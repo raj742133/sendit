@@ -511,7 +511,7 @@ impl Room {
             rand_b64(8).chars().filter(|c| c.is_ascii_alphanumeric()).collect()
         };
         let from = format!("peer:{}", &peer_id(&fp)[..8]);
-        let res = self.store_file(base_dir, segs, batch, size, from, Some(alias), Store::Received, body).await;
+        let res = self.store_file(base_dir, segs, batch, size, from, Some(alias), Store::Received, body, None).await;
 
         let all_done = {
             let mut st = self.st();

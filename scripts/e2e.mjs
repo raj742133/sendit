@@ -96,6 +96,37 @@ try {
   }
   assert.equal(fs.readFileSync(path.join(tmp, 'received', 'Trip', 'sub', 'b.jpg'), 'utf8'), 'Trip/sub/b.jpg'); ok('folder structure preserved');
 
+  // resumable upload: the connection drops half way, the next request carries on from what arrived
+  {
+    const data = crypto.randomBytes(3 * 1024 * 1024), uid = 'resume-test-' + crypto.randomBytes(4).toString('hex');
+    const url = (off) => A(`upload?name=resumed.bin&batch=rs&uid=${uid}&offset=${off}&total=${data.length}`);
+    const G = { 'x-sendit': '1', cookie: guest };
+    r = await fetch(A(`upload-status?uid=${uid}`), { headers: G });
+    assert.equal((await r.json()).have, 0); ok('a new resumable upload starts at 0');
+    const half = 1200000;
+    const { default: http } = await import('node:http');
+    await new Promise((resolve) => {
+      const u = new URL(url(0));
+      const rq = http.request(u, { method: 'PUT', headers: { ...G, 'content-length': String(data.length) } }, () => resolve());
+      rq.on('error', () => resolve());
+      rq.write(data.subarray(0, half), () => setTimeout(() => { rq.destroy(); }, 300));
+    });
+    let have = 0;
+    for (let i = 0; i < 20 && have < half; i++) { await new Promise((x) => setTimeout(x, 150)); have = (await (await fetch(A(`upload-status?uid=${uid}`), { headers: G })).json()).have; }
+    assert.equal(have, half); ok('after the drop the server still reports the bytes that arrived');
+    assert.ok(!fs.existsSync(path.join(tmp, 'received', 'resumed.bin'))); ok('nothing appears under the real name until the file is complete');
+    r = await fetch(url(500), { method: 'PUT', headers: G, body: data.subarray(500) });
+    assert.equal(r.status, 409); assert.equal((await r.json()).have, half); ok('a resume from the wrong offset is refused and says where to start');
+    r = await fetch(url(half), { method: 'PUT', headers: G, body: data.subarray(half) });
+    assert.equal(r.status, 201); ok('resuming from the reported offset finishes the upload');
+    assert.ok(fs.readFileSync(path.join(tmp, 'received', 'resumed.bin')).equals(data)); ok('the resumed file is byte for byte identical');
+    r = await fetch(A(`upload?name=bad.bin&uid=${uid}&offset=0&total=10`), { method: 'PUT', headers: G, body: 'abc' });
+    assert.equal(r.status, 400); ok('a range that does not add up to the total is refused');
+    r = await fetch(A('upload?name=bad.bin&uid=x&offset=0&total=3'), { method: 'PUT', headers: G, body: 'abc' });
+    assert.equal(r.status, 400); ok('a malformed upload id is refused');
+    assert.ok(!fs.readdirSync(path.join(tmp, 'received')).some((f) => f.startsWith('.sendit-resume-'))); ok('no partial files are left behind');
+  }
+
   // host -> guest: host uploads, guest downloads with range
   r = await fetch(A('upload?name=host-file.txt&batch=h1'), { method: 'PUT', headers: { 'x-sendit': '1', cookie: hostCookie }, body: '0123456789' });
   const hostItem = await r.json();

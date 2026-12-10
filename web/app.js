@@ -523,17 +523,28 @@ function pump() {
   }
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// A dropped connection (Wi-Fi blip, phone sleeping) does not lose the file: the server keeps what arrived,
+// and the page asks how much that was and sends the rest.
 function sendOne(f, job) {
   running++;
   f.state = 'sending';
-  const q = new URLSearchParams({ name: f.file.name, rel: f.rel, batch: job.batch });
+  f.uid = `u${rand()}${rand()}`.replace(/[^A-Za-z0-9_-]/g, 'x');
+  f.tries = 0;
+  attempt(f, job, 0);
+}
+
+function attempt(f, job, offset) {
+  const q = new URLSearchParams({ name: f.file.name, rel: f.rel, batch: job.batch, uid: f.uid, offset: String(offset), total: String(f.file.size) });
   const x = new XMLHttpRequest();
   f.xhr = x;
   x.open('PUT', `${base}api/upload?${q}`);
   x.setRequestHeader('x-sendit', '1');
-  x.upload.onprogress = (e) => { f.loaded = e.loaded; throttleJobs(); };
+  x.upload.onprogress = (e) => { f.loaded = offset + e.loaded; f.reconnecting = false; throttleJobs(); };
   const finish = (ok) => {
     running--;
+    f.reconnecting = false;
     f.state = ok ? 'done' : f.state === 'cancelled' ? 'cancelled' : 'error';
     if (ok) f.loaded = f.file.size;
     if (f.state === 'error') job.failed++;
@@ -541,10 +552,33 @@ function sendOne(f, job) {
     afterFile(job);
     pump();
   };
-  x.onload = () => finish(x.status === 201);
-  x.onerror = () => finish(false);
+  const again = async (wait) => {
+    if (f.state === 'cancelled') return finish(false);
+    if (++f.tries > 14) return finish(false);
+    f.reconnecting = true;
+    renderJobs();
+    await sleep(wait ?? Math.min(800 * f.tries, 5000));
+    if (f.state === 'cancelled') return finish(false);
+    const r = await fetch(`${base}api/upload-status?uid=${f.uid}`, { credentials: 'same-origin', headers: { 'x-sendit': '1' } }).catch(() => null);
+    if (!r) return again();
+    if (r.status === 401 || r.status === 403) return finish(false);
+    if (!r.ok) return again();
+    const st = await r.json().catch(() => null);
+    if (!st || st.busy) return again(1000);
+    attempt(f, job, Math.min(st.have || 0, f.file.size));
+  };
+  x.onload = async () => {
+    if (x.status === 201) return finish(true);
+    if (x.status === 409) {
+      let body = {};
+      try { body = JSON.parse(x.responseText); } catch {}
+      return body.error === 'busy' ? again(1000) : attempt(f, job, Math.min(body.have || 0, f.file.size));
+    }
+    finish(false);
+  };
+  x.onerror = () => again();
   x.onabort = () => finish(false);
-  x.send(f.file);
+  x.send(offset ? f.file.slice(offset) : f.file);
 }
 
 function afterFile(job) {
@@ -582,7 +616,7 @@ function renderJobs() {
       : `${fmtSize(sent)} of ${fmtSize(j.total)}`;
     const st = li.querySelector('.js');
     st.className = `stamp js ${errN ? 'stamp--alert' : finished ? 'stamp--ok' : 'stamp--ink'}`;
-    st.textContent = errN ? 'Failed' : finished ? 'Sent' : 'Sending';
+    st.textContent = errN ? 'Failed' : finished ? 'Sent' : j.files.some((f) => f.reconnecting) ? 'Reconnecting' : 'Sending';
     li.querySelector('.bar > i').style.setProperty('--p', String(pct / 100));
     const acts = li.querySelector('.row__acts');
     acts.replaceChildren();

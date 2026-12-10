@@ -200,6 +200,8 @@ struct State_ {
     pin: String,
     pin_hits: HashMap<IpAddr, Vec<Instant>>,
     pin_wait: HashMap<String, nearby::PinWait>,
+    /// Resumable uploads currently being written, so two requests never append to one partial file.
+    resuming: HashSet<String>,
 }
 
 struct Inner {
@@ -312,6 +314,37 @@ fn wellformed_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// A resumable upload carries its own id, where it starts and how big the whole file is.
+struct Resume {
+    uid: String,
+    offset: u64,
+    total: u64,
+}
+
+/// Half-finished resumable uploads nobody came back to are removed after a day.
+async fn sweep_stale_partials(dir: &Path) {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !(name.starts_with(".sendit-resume-") && name.ends_with(".part")) {
+            continue;
+        }
+        let old = e.metadata().await.ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|a| a > Duration::from_secs(24 * 3600)).unwrap_or(false);
+        if old {
+            let _ = tokio::fs::remove_file(e.path()).await;
+        }
+    }
+}
+
+fn wellformed_uid(s: &str) -> bool {
+    (8..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Where the bytes of a resumable upload wait until the file is complete.
+fn resume_path(base_dir: &Path, from: &str, uid: &str) -> PathBuf {
+    base_dir.join(format!(".sendit-resume-{}.part", &sha(&format!("{from}|{uid}"))[..24]))
+}
+
 async fn read_json(body: Body, limit: usize) -> Result<Value, StatusCode> {
     let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     if bytes.is_empty() {
@@ -401,6 +434,7 @@ impl Room {
                 pin: cfg.pin,
                 pin_hits: HashMap::new(),
                 pin_wait: HashMap::new(),
+                resuming: HashSet::new(),
             }),
             tx,
             shutdown: Mutex::new(None),
@@ -787,6 +821,9 @@ impl Room {
             return err(StatusCode::FORBIDDEN, "pending");
         }
 
+        if route == "upload-status" && method == Method::GET {
+            return self.upload_status(&who, &q).await;
+        }
         if route == "upload" && method == Method::PUT {
             return self.upload(&who, &q, &headers, req.into_body()).await;
         }
@@ -961,7 +998,22 @@ impl Room {
             segs = vec![safe_segment(&name)];
         }
         let store = if who.host { Store::Outgoing } else { Store::Received };
-        match self.store_file(base_dir, segs, batch, len, who.id.clone(), None, store, body).await {
+        let resume = match q.get("uid") {
+            Some(uid) if wellformed_uid(uid) => {
+                let offset = q.get("offset").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let Some(total) = q.get("total").and_then(|s| s.parse::<u64>().ok()) else { return err(StatusCode::BAD_REQUEST, "bad-total") };
+                if offset.checked_add(len) != Some(total) {
+                    return err(StatusCode::BAD_REQUEST, "bad-range");
+                }
+                Some(Resume { uid: uid.clone(), offset, total })
+            }
+            Some(_) => return err(StatusCode::BAD_REQUEST, "bad-uid"),
+            None => None,
+        };
+        if resume.as_ref().map(|r| r.offset == 0).unwrap_or(false) {
+            sweep_stale_partials(&base_dir).await;
+        }
+        match self.store_file(base_dir, segs, batch, len, who.id.clone(), None, store, body, resume).await {
             Ok(item) => {
                 let out = Self::public_item(&self.st(), &item);
                 self.add_item(item);
@@ -971,9 +1023,18 @@ impl Room {
         }
     }
 
+    /// How many bytes of a resumable upload are already safely on disk (0 if none).
+    async fn upload_status(&self, who: &Who, q: &HashMap<String, String>) -> Response<Body> {
+        let Some(uid) = q.get("uid").filter(|u| wellformed_uid(u)) else { return err(StatusCode::BAD_REQUEST, "bad-uid") };
+        let base_dir = if who.host { self.0.outgoing_dir.clone() } else { self.st().receive_dir.clone() };
+        let have = tokio::fs::metadata(resume_path(&base_dir, &who.id, uid)).await.map(|m| m.len()).unwrap_or(0);
+        let busy = self.st().resuming.contains(&format!("{}|{uid}", who.id));
+        json_resp(StatusCode::OK, json!({ "have": have, "busy": busy }))
+    }
+
     /// Stream one file to disk under `base_dir` (never overwriting, via a `.sendit-part` temp file) and return its item.
     #[allow(clippy::too_many_arguments)]
-    async fn store_file(&self, base_dir: PathBuf, mut segs: Vec<String>, batch: String, len: u64, from: String, from_name_hint: Option<String>, store: Store, body: Body) -> Result<Item, Response<Body>> {
+    async fn store_file(&self, base_dir: PathBuf, mut segs: Vec<String>, batch: String, len: u64, from: String, from_name_hint: Option<String>, store: Store, body: Body, resume: Option<Resume>) -> Result<Item, Response<Body>> {
         // Decide the final path under the lock so concurrent uploads never collide.
         let target = {
             let mut st = self.st();
@@ -1007,22 +1068,48 @@ impl Room {
             target
         };
 
-        let tmp = PathBuf::from(format!("{}.sendit-part", target.display()));
+        let rkey = resume.as_ref().map(|r| format!("{from}|{}", r.uid));
+        let tmp = match &resume {
+            Some(r) => resume_path(&base_dir, &from, &r.uid),
+            None => PathBuf::from(format!("{}.sendit-part", target.display())),
+        };
+        if let (Some(k), Some(r)) = (&rkey, &resume) {
+            let have = tokio::fs::metadata(&tmp).await.map(|m| m.len()).unwrap_or(0);
+            let mut st = self.st();
+            let bad = if !st.resuming.insert(k.clone()) {
+                Some(("busy", have))
+            } else if r.offset != 0 && r.offset != have {
+                st.resuming.remove(k);
+                Some(("offset", have))
+            } else {
+                None
+            };
+            if let Some((why, have)) = bad {
+                st.reserved.remove(&target);
+                return Err(json_resp(StatusCode::CONFLICT, json!({ "error": why, "have": have })));
+            }
+        }
+        let full = resume.as_ref().map(|r| r.total).unwrap_or(len);
+        let start = resume.as_ref().map(|r| r.offset).unwrap_or(0);
         let up_id = rand_b64(6);
-        let got = Arc::new(AtomicU64::new(0));
+        let got = Arc::new(AtomicU64::new(start));
         let from_name = {
             let mut st = self.st();
             let from_name = from_name_hint.unwrap_or_else(|| st.devices.get(&from).map(|d| d.name.clone()).unwrap_or_default());
-            st.arriving.insert(up_id.clone(), Arriving { from: from.clone(), from_name: from_name.clone(), name: segs.join("/"), size: len, got: got.clone() });
+            st.arriving.insert(up_id.clone(), Arriving { from: from.clone(), from_name: from_name.clone(), name: segs.join("/"), size: full, got: got.clone() });
             from_name
         };
 
         let result: Result<(), ()> = async {
-            let mut file = tokio::fs::File::create(&tmp).await.map_err(|_| ())?;
+            let mut file = if start > 0 { tokio::fs::OpenOptions::new().append(true).open(&tmp).await.map_err(|_| ())? } else { tokio::fs::File::create(&tmp).await.map_err(|_| ())? };
             let mut stream = body.into_data_stream();
             let mut last = Instant::now();
+            let mut stream_ok = true;
             while let Some(chunk) = stream.next().await {
-                let c = chunk.map_err(|_| ())?;
+                let Ok(c) = chunk else {
+                    stream_ok = false;
+                    break;
+                };
                 file.write_all(&c).await.map_err(|_| ())?;
                 got.fetch_add(c.len() as u64, Ordering::Relaxed);
                 if last.elapsed() > Duration::from_millis(400) {
@@ -1032,7 +1119,7 @@ impl Room {
             }
             file.flush().await.map_err(|_| ())?;
             drop(file);
-            if got.load(Ordering::Relaxed) != len {
+            if !stream_ok || got.load(Ordering::Relaxed) != full {
                 return Err(());
             }
             tokio::fs::rename(&tmp, &target).await.map_err(|_| ())
@@ -1043,9 +1130,15 @@ impl Room {
             let mut st = self.st();
             st.arriving.remove(&up_id);
             st.reserved.remove(&target);
+            if let Some(k) = &rkey {
+                st.resuming.remove(k);
+            }
         }
         if result.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
+            // A resumable upload keeps what arrived so the next attempt can carry on from there.
+            if resume.is_none() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
             self.notify();
             return Err(err(StatusCode::BAD_REQUEST, "upload-failed"));
         }
@@ -1055,7 +1148,7 @@ impl Room {
             kind: "file",
             name: segs.last().cloned().unwrap_or_default(),
             rel: if segs.len() > 1 { segs.join("/") } else { String::new() },
-            size: len,
+            size: full,
             from,
             from_name,
             at: now_ms(),
