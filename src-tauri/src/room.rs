@@ -30,6 +30,7 @@ use crate::util::{self, content_disposition, lan_addresses, safe_rel_path, safe_
 use crate::zip::{write_zip, zip_fits, Entry};
 
 mod nearby;
+mod tls;
 mod update;
 use nearby::{Offer, Outgoing, Peer};
 use update::Update;
@@ -119,6 +120,9 @@ struct Config {
     /// An update version the person chose to skip. A newer one is offered again.
     #[serde(default)]
     skip_version: String,
+    /// Optional code a sender must type before this device shows an incoming offer.
+    #[serde(default)]
+    pin: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -184,6 +188,8 @@ struct State_ {
     hits: HashMap<IpAddr, Vec<Instant>>,
     // nearby devices (LocalSend v2 compatible)
     device_id: String,
+    tls_port: u16,
+    clients: HashMap<String, reqwest::Client>,
     nearby: bool,
     peers: HashMap<String, Peer>,
     offers: HashMap<String, Offer>,
@@ -191,6 +197,9 @@ struct State_ {
     offer_hits: HashMap<IpAddr, Vec<Instant>>,
     update: Update,
     skip_version: String,
+    pin: String,
+    pin_hits: HashMap<IpAddr, Vec<Instant>>,
+    pin_wait: HashMap<String, nearby::PinWait>,
 }
 
 struct Inner {
@@ -201,6 +210,8 @@ struct Inner {
     state: Mutex<State_>,
     tx: broadcast::Sender<()>,
     shutdown: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
+    tls_shutdown: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
+    identity: Option<tls::Identity>,
     http: reqwest::Client,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -350,6 +361,8 @@ impl Room {
             cfg.device_id = rand_hex(16);
         }
         let receive_dir = cfg.receive_dir.clone().unwrap_or(o.receive_dir);
+        let _ = tls::provider().as_ref().clone().install_default();
+        let identity = tls::load_or_create(&o.config_dir);
 
         let mut devices = HashMap::new();
         for d in &cfg.devices {
@@ -375,7 +388,9 @@ impl Room {
                 batch_roots: HashMap::new(),
                 reserved: HashSet::new(),
                 hits: HashMap::new(),
-                device_id: cfg.device_id,
+                device_id: identity.as_ref().map(|i| i.fingerprint.clone()).unwrap_or(cfg.device_id),
+                tls_port: 0,
+                clients: HashMap::new(),
                 nearby: cfg.nearby.unwrap_or(true),
                 peers: HashMap::new(),
                 offers: HashMap::new(),
@@ -383,11 +398,16 @@ impl Room {
                 offer_hits: HashMap::new(),
                 update: Update::default(),
                 skip_version: cfg.skip_version,
+                pin: cfg.pin,
+                pin_hits: HashMap::new(),
+                pin_wait: HashMap::new(),
             }),
             tx,
             shutdown: Mutex::new(None),
+            tls_shutdown: Mutex::new(None),
+            identity,
             // LAN peers use self-signed certificates (that is how LocalSend works), so certificates are not checked for them.
-            http: reqwest::Client::builder().danger_accept_invalid_certs(true).connect_timeout(Duration::from_secs(5)).build().map_err(std::io::Error::other)?,
+            http: reqwest::Client::builder().use_native_tls().danger_accept_invalid_certs(true).connect_timeout(Duration::from_secs(5)).build().map_err(std::io::Error::other)?,
             tasks: Mutex::new(Vec::new()),
         }));
         room.save();
@@ -424,6 +444,7 @@ impl Room {
                 device_id: st.device_id.clone(),
                 nearby: Some(st.nearby),
                 skip_version: st.skip_version.clone(),
+                pin: st.pin.clone(),
             }
         };
         if let Ok(s) = serde_json::to_string_pretty(&cfg) {
@@ -478,13 +499,38 @@ impl Room {
                 .await;
         });
         *self.0.shutdown.lock().unwrap() = Some((stop_tx, handle));
+        self.start_tls().await;
         self.start_nearby();
         self.start_update_checks();
         Ok(self.info())
     }
 
+    /// The encrypted twin of the server: same routes, on its own port, with this install's certificate.
+    async fn start_tls(&self) {
+        let Some(cfg) = self.0.identity.as_ref().and_then(tls::server_config) else { return };
+        let Ok(tcp) = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await else { return };
+        let Ok(l) = tls::TlsListener::new(tcp, cfg) else { return };
+        let Ok(addr) = axum::serve::Listener::local_addr(&l) else { return };
+        self.st().tls_port = addr.port();
+        let app = axum::Router::new().fallback(handle_tls).with_state(self.clone());
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(l, app.into_make_service_with_connect_info::<tls::RemoteAddr>())
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+        *self.0.tls_shutdown.lock().unwrap() = Some((stop_tx, h));
+    }
+
     pub async fn stop(&self) {
         self.stop_nearby();
+        if let Some((tx, handle)) = self.0.tls_shutdown.lock().unwrap().take() {
+            let _ = tx.send(());
+            handle.abort();
+        }
+        self.st().tls_port = 0;
         let taken = self.0.shutdown.lock().unwrap().take();
         if let Some((tx, handle)) = taken {
             let _ = tx.send(());
@@ -638,6 +684,10 @@ impl Room {
 }
 
 // ---- HTTP entry point -----------------------------------------------------
+
+async fn handle_tls(State(room): State<Room>, ConnectInfo(addr): ConnectInfo<tls::RemoteAddr>, req: Request<Body>) -> Response<Body> {
+    handle(State(room), ConnectInfo(addr.0), req).await
+}
 
 async fn handle(State(room): State<Room>, ConnectInfo(addr): ConnectInfo<SocketAddr>, req: Request<Body>) -> Response<Body> {
     if !host_ok(req.headers()) {

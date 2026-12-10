@@ -782,6 +782,7 @@ function sendStatus(send) {
       return { cls: 'go', text: bits.join(' · '), p: send.total ? send.sent / send.total : 0 };
     }
     case 'cancelled': return { cls: 'bad', text: 'Cancelled.', p: null };
+    case 'pin': return { cls: 'wait', text: 'This device asks for a PIN. Type it to send.', p: null };
     case 'done': return { cls: 'ok', text: `Sent ${send.label}`, p: 1 };
     case 'declined': return { cls: 'bad', text: 'They declined.', p: null };
     case 'busy': return { cls: 'bad', text: 'They are busy. Try again in a moment.', p: null };
@@ -803,7 +804,20 @@ function buildPeer(p) {
       h('span', { class: 'peer__check', 'aria-hidden': 'true' }, icon('check')),
       h('span', { class: 'peer__msg' }),
       h('button', { class: 'btn btn--sm btn--bare peer__cancel', type: 'button', hidden: true }, icon('x'), 'Cancel'),
+      h('form', { class: 'peer__pin', hidden: true, autocomplete: 'off' },
+        h('input', { type: 'text', maxlength: '16', placeholder: 'PIN', 'aria-label': 'PIN for this device', autocomplete: 'off', spellcheck: 'false' }),
+        h('button', { class: 'btn btn--sm btn--primary', type: 'submit' }, 'Send')),
       h('div', { class: 'bar' }, h('i'))));
+  li.querySelector('.peer__pin').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = e.target.querySelector('input');
+    const pin = input.value.trim();
+    if (!pin) return input.focus();
+    input.value = '';
+    const files = pendingFiles.get(li.dataset.id);
+    if (files) { pendingFiles.delete(li.dataset.id); sendFilesToPeer(li.dataset.id, files, pin); }
+    else if (li.dataset.send) api(`host/sends/${li.dataset.send}/pin`, { method: 'POST', body: JSON.stringify({ pin }) }).catch(() => {});
+  });
   li.addEventListener('animationend', (e) => { if (e.animationName === 'peerIn') li.classList.remove('peer--in'); });
   li.querySelector('.peer__cancel').addEventListener('click', () => { if (li.dataset.send) api(`host/sends/${li.dataset.send}/cancel`, { method: 'POST' }).catch(() => {}); });
   li.querySelector('[data-act=files]').addEventListener('click', () => pickForPeer(li.dataset.id, 'files'));
@@ -813,10 +827,13 @@ function buildPeer(p) {
 
 function updatePeer(li, p, send) {
   li.querySelector('.peer__name').textContent = p.name;
-  li.querySelector('.peer__sub').textContent = p.ip;
+  li.querySelector('.peer__sub').textContent = `${p.ip} · ${p.secure ? 'encrypted' : 'not encrypted'}`;
   li.title = `${p.name}${p.model ? ` (${p.model})` : ''} · ${p.ip}`;
   const box = li.querySelector('.peer__status');
-  const busy = send && (send.state === 'waiting' || send.state === 'sending');
+  const busy = send && (send.state === 'waiting' || send.state === 'sending' || send.state === 'pin');
+  const needPin = send && send.state === 'pin';
+  const pinForm = li.querySelector('.peer__pin');
+  if (pinForm.hidden === needPin) { pinForm.hidden = !needPin; if (needPin) pinForm.querySelector('input').focus(); }
   li.querySelectorAll('.peer__btns .btn').forEach((b) => { b.disabled = !!busy; });
   box.hidden = !send;
   const cx = li.querySelector('.peer__cancel');
@@ -842,6 +859,7 @@ function renderNearby(s) {
   const nb = s.nearby;
   $('nb-toggle').checked = nb.on;
   peers = nb.peers;
+  if (document.activeElement !== $('nb-pin')) $('nb-pin').value = nb.pin || '';
   const latest = new Map();
   for (const sd of nb.sends) if (!latest.has(sd.peer)) latest.set(sd.peer, sd);
 
@@ -874,6 +892,11 @@ function renderNearby(s) {
     radar.querySelector('.radar__txt span').textContent = 'Open SendIt or LocalSend on another device on the same Wi-Fi and it shows up here.';
   }
 }
+$('nb-pin').addEventListener('change', async (e) => {
+  const r = await api('host/pin', { method: 'POST', body: JSON.stringify({ pin: e.target.value.trim() }) }).catch(() => null);
+  if (!r || !r.ok) toast('A PIN can only use letters and digits.');
+  else toast(e.target.value.trim() ? 'PIN saved. Senders must type it.' : 'PIN removed.');
+});
 $('nb-toggle').addEventListener('change', (e) => api('host/nearby', { method: 'POST', body: JSON.stringify({ on: e.target.checked }) }));
 
 function renderOffers(s) {
@@ -909,14 +932,16 @@ function renderOffers(s) {
 }
 
 // Send browser-side files (picked or dropped in a plain browser) to a nearby device, relayed by the local server.
-async function sendFilesToPeer(id, files) {
+const pendingFiles = new Map();
+async function sendFilesToPeer(id, files, pin) {
   const peer = peers.find((p) => p.id === id);
   if (!peer || !files.length) return;
   const label = files.length === 1 ? files[0].rel || files[0].file.name : `${files.length} files`;
   const meta = files.map((f, i) => ({ id: `f${i}`, name: f.rel || f.file.name, size: f.file.size, type: f.file.type || '' }));
-  const r = await api(`host/peers/${id}/offer`, { method: 'POST', body: JSON.stringify({ label, files: meta }) }).catch(() => null);
+  const r = await api(`host/peers/${id}/offer`, { method: 'POST', body: JSON.stringify({ label, files: meta, pin }) }).catch(() => null);
   if (!r || !r.ok) {
     const e = r ? await r.json().catch(() => ({})) : {};
+    if (e.error === 'pin-required') { pendingFiles.set(id, files); return; }
     if (e.error !== 'declined') toast(e.error === 'peer-gone' ? `${peer.name} is no longer on the network.` : e.error === 'busy' ? `${peer.name} is busy.` : `Could not reach ${peer.name}.`);
     return;
   }

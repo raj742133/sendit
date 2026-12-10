@@ -69,6 +69,13 @@ pub(super) struct Offer {
     expires_ms: u64,
 }
 
+/// Files waiting for the person to type the other device's PIN.
+pub(super) struct PinWait {
+    found: Vec<(PathBuf, String, u64)>,
+    label: String,
+    at: Instant,
+}
+
 pub(super) struct Outgoing {
     id: String,
     peer_pid: String,
@@ -81,6 +88,8 @@ pub(super) struct Outgoing {
     state: &'static str, // waiting | sending | done | declined | busy | pin | failed | cancelled
     stop: Arc<AtomicBool>,
     stop_n: Arc<tokio::sync::Notify>,
+    client: reqwest::Client,
+    secure: bool,
     session: String,
     tokens: HashMap<String, String>,
     base: String,
@@ -134,9 +143,10 @@ impl Room {
     /// Our own description, as LocalSend devices expect it.
     fn my_info(&self) -> Value {
         let st = self.st();
+        let secure = st.tls_port != 0;
         json!({
             "alias": self.0.host_name, "version": "2.0", "deviceModel": "SendIt", "deviceType": "desktop",
-            "fingerprint": st.device_id, "port": st.port, "protocol": "http", "download": false,
+            "fingerprint": st.device_id, "port": if secure { st.tls_port } else { st.port }, "protocol": if secure { "https" } else { "http" }, "download": false,
         })
     }
 
@@ -264,9 +274,8 @@ impl Room {
         self.upsert_peer(p.clone());
         if wants_reply {
             // Preferred reply: tell them about us over HTTP; fall back to a multicast reply.
-            let ok = self
-                .0
-                .http
+            let Some(client) = self.client_for(&p) else { return };
+            let ok = client
                 .post(format!("{}/api/localsend/v2/register", p.base()))
                 .timeout(Duration::from_secs(3))
                 .json(&self.my_info())
@@ -299,7 +308,7 @@ impl Room {
         peers.sort_by(|a, b| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()));
         let peers: Vec<Value> = peers
             .iter()
-            .map(|p| json!({ "id": p.pid, "name": p.alias, "type": p.device_type, "model": p.model, "ip": p.ip.to_string() }))
+            .map(|p| json!({ "id": p.pid, "name": p.alias, "type": p.device_type, "model": p.model, "ip": p.ip.to_string(), "secure": p.https }))
             .collect();
         let mut offers: Vec<&Offer> = st.offers.values().filter(|o| o.decide.is_some()).collect();
         offers.sort_by_key(|o| o.expires_ms);
@@ -321,11 +330,11 @@ impl Room {
             .map(|o| {
                 json!({
                     "id": o.id, "peer": o.peer_pid, "to": o.peer_alias, "label": o.label, "files": o.files, "doneFiles": o.done_files,
-                    "total": o.total, "sent": o.sent.load(Ordering::Relaxed), "state": o.state,
+                    "total": o.total, "sent": o.sent.load(Ordering::Relaxed), "state": o.state, "secure": o.secure,
                 })
             })
             .collect();
-        json!({ "on": st.nearby, "peers": peers, "offers": offers, "sends": sends })
+        json!({ "on": st.nearby, "peers": peers, "offers": offers, "sends": sends, "pin": st.pin })
     }
 }
 
@@ -351,7 +360,12 @@ impl Room {
                 }
                 json_resp(StatusCode::OK, self.my_info())
             }
-            ("POST", "prepare-upload") => self.prepare_upload(addr.ip(), req.into_body()).await,
+            ("POST", "prepare-upload") => {
+                if let Some(refusal) = self.check_pin(addr.ip(), q.get("pin").map(String::as_str).unwrap_or("")) {
+                    return refusal;
+                }
+                self.prepare_upload(addr.ip(), req.into_body()).await
+            }
             ("POST", "upload") => self.peer_upload(addr.ip(), &q, req.into_body()).await,
             ("POST", "cancel") => {
                 let sid = q.get("sessionId").cloned().unwrap_or_default();
@@ -369,6 +383,26 @@ impl Room {
             }
             _ => not_found(),
         }
+    }
+
+    /// If this device has a PIN, a sender must give it. Wrong guesses are rate limited per address.
+    fn check_pin(&self, ip: IpAddr, given: &str) -> Option<Response<Body>> {
+        let mut st = self.st();
+        if st.pin.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let right = safe_eq(given, &st.pin);
+        let hits = st.pin_hits.entry(ip).or_default();
+        hits.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if hits.len() >= 5 {
+            return Some(err(StatusCode::TOO_MANY_REQUESTS, "slow-down"));
+        }
+        if right {
+            return None;
+        }
+        hits.push(now);
+        Some(err(StatusCode::UNAUTHORIZED, "pin-required"))
     }
 
     async fn prepare_upload(&self, ip: IpAddr, body: Body) -> Response<Body> {
@@ -537,6 +571,24 @@ async fn walk_paths(paths: Vec<PathBuf>) -> Vec<(PathBuf, String, u64)> {
 }
 
 impl Room {
+    /// The HTTP client for one peer: plain for http devices, and for https devices one that only accepts
+    /// the certificate they announced.
+    fn client_for(&self, p: &Peer) -> Option<reqwest::Client> {
+        if !p.https {
+            return Some(self.0.http.clone());
+        }
+        let mut st = self.st();
+        if let Some(c) = st.clients.get(&p.fingerprint) {
+            return Some(c.clone());
+        }
+        let c = super::tls::pinned_client(&p.fingerprint)?;
+        if st.clients.len() > 64 {
+            st.clients.clear();
+        }
+        st.clients.insert(p.fingerprint.clone(), c.clone());
+        Some(c)
+    }
+
     fn find_peer(&self, pid: &str) -> Option<Peer> {
         self.st().peers.get(pid).filter(|p| p.seen.elapsed() < PEER_TTL * 2).cloned()
     }
@@ -545,7 +597,7 @@ impl Room {
         if let Some(o) = self.st().outgoing.get_mut(id) {
             if o.finished.is_none() {
                 o.state = state;
-                if matches!(state, "done" | "declined" | "busy" | "pin" | "failed" | "cancelled") {
+                if matches!(state, "done" | "declined" | "busy" | "failed" | "cancelled") {
                     o.finished = Some(Instant::now());
                 }
             }
@@ -559,10 +611,10 @@ impl Room {
 
     /// Stop a send that is waiting for the other side or already uploading, and tell the other device.
     pub(super) fn cancel_send(&self, id: &str) -> bool {
-        let (stop, n, base, session, live) = {
+        let (stop, n, base, session, live, client) = {
             let st = self.st();
             let Some(o) = st.outgoing.get(id) else { return false };
-            (o.stop.clone(), o.stop_n.clone(), o.base.clone(), o.session.clone(), o.finished.is_none())
+            (o.stop.clone(), o.stop_n.clone(), o.base.clone(), o.session.clone(), o.finished.is_none(), o.client.clone())
         };
         if !live {
             return false;
@@ -571,7 +623,7 @@ impl Room {
         n.notify_one();
         self.set_send_state(id, "cancelled");
         if !session.is_empty() {
-            let (http, url) = (self.0.http.clone(), format!("{base}/api/localsend/v2/cancel?sessionId={session}"));
+            let (http, url) = (client, format!("{base}/api/localsend/v2/cancel?sessionId={session}"));
             tokio::spawn(async move {
                 let _ = http.post(url).timeout(Duration::from_secs(5)).send().await;
             });
@@ -580,11 +632,13 @@ impl Room {
     }
 
     /// Ask the peer to accept these files. Resolves when the person on the other side decides.
-    async fn begin_send(&self, pid: &str, files: Vec<OutFile>, label: String) -> Result<String, (StatusCode, &'static str)> {
+    async fn begin_send(&self, pid: &str, files: Vec<OutFile>, label: String, pin: Option<String>) -> Result<String, (StatusCode, &'static str)> {
         let Some(peer) = self.find_peer(pid) else { return Err((StatusCode::NOT_FOUND, "peer-gone")) };
+        self.st().outgoing.retain(|_, o| !(o.peer_pid == peer.pid && o.state == "pin"));
         if files.is_empty() || files.len() > MAX_FILES {
             return Err((StatusCode::BAD_REQUEST, "bad-files"));
         }
+        let Some(client) = self.client_for(&peer) else { return Err((StatusCode::BAD_GATEWAY, "failed")) };
         let send_id = rand_b64(9);
         let sent = Arc::new(AtomicU64::new(0));
         {
@@ -603,6 +657,8 @@ impl Room {
                     state: "waiting",
                     stop: Arc::new(AtomicBool::new(false)),
                     stop_n: Arc::new(tokio::sync::Notify::new()),
+                    client: client.clone(),
+                    secure: peer.https,
                     session: String::new(),
                     tokens: HashMap::new(),
                     base: peer.base(),
@@ -619,7 +675,11 @@ impl Room {
             .collect();
         let body = json!({ "info": self.my_info(), "files": map });
         let (stop, stop_n) = self.stopper(&send_id).expect("just inserted");
-        let req = self.0.http.post(format!("{}/api/localsend/v2/prepare-upload", peer.base())).timeout(Duration::from_secs(90)).json(&body).send();
+        let q = match pin.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => format!("?{}", form_urlencoded::Serializer::new(String::new()).append_pair("pin", p).finish()),
+            None => String::new(),
+        };
+        let req = client.post(format!("{}/api/localsend/v2/prepare-upload{q}", peer.base())).timeout(Duration::from_secs(90)).json(&body).send();
         let resp = tokio::select! {
             r = req => r,
             _ = stop_n.notified() => return Err((StatusCode::GONE, "cancelled")),
@@ -659,21 +719,21 @@ impl Room {
 
     /// POST one file to the peer. `body` is counted as it goes, which drives the progress bar.
     async fn post_file(&self, send_id: &str, pid: &str, file_id: &str, size: u64, body: reqwest::Body) -> Result<(), ()> {
-        let (base, session, token) = {
+        let (base, session, token, client) = {
             let st = self.st();
             let Some(o) = st.outgoing.get(send_id) else { return Err(()) };
             if o.peer_pid != pid || o.state != "sending" {
                 return Err(());
             }
             let Some(t) = o.tokens.get(file_id) else { return Err(()) };
-            (o.base.clone(), o.session.clone(), t.clone())
+            (o.base.clone(), o.session.clone(), t.clone(), o.client.clone())
         };
         let qs = form_urlencoded::Serializer::new(String::new()).append_pair("sessionId", &session).append_pair("fileId", file_id).append_pair("token", &token).finish();
         let Some((stop, stop_n)) = self.stopper(send_id) else { return Err(()) };
         if stop.load(Ordering::SeqCst) {
             return Err(());
         }
-        let req = self.0.http.post(format!("{base}/api/localsend/v2/upload?{qs}")).header(header::CONTENT_LENGTH, size).body(body).send();
+        let req = client.post(format!("{base}/api/localsend/v2/upload?{qs}")).header(header::CONTENT_LENGTH, size).body(body).send();
         let r = tokio::select! {
             r = req => r,
             _ = stop_n.notified() => return Err(()),
@@ -705,21 +765,24 @@ impl Room {
         self.st().outgoing.get(send_id).map(|o| o.sent.clone()).unwrap_or_default()
     }
 
-    /// Send files and folders that are already on this PC (native picker or drop from Explorer / Finder).
-    pub(super) async fn send_paths(&self, pid: &str, paths: Vec<PathBuf>) -> Result<usize, (StatusCode, &'static str)> {
-        if self.find_peer(pid).is_none() {
-            return Err((StatusCode::NOT_FOUND, "peer-gone"));
-        }
-        let found = walk_paths(paths).await;
-        if found.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "nothing-to-send"));
-        }
+    /// Offer `found` to the peer and upload each file once they accept. With a wrong or missing PIN the files wait
+    /// (see `PinWait`) until the person types the right one.
+    fn spawn_send(&self, pid: String, found: Vec<(PathBuf, String, u64)>, label: String, pin: Option<String>) {
         let files: Vec<OutFile> = found.iter().enumerate().map(|(i, (_, n, s))| OutFile { id: format!("f{i}"), name: n.clone(), size: *s, mime: mime_of(n) }).collect();
-        let label = if found.len() == 1 { found[0].1.clone() } else { format!("{} files", found.len()) };
-        let n = found.len();
-        let (me, pid) = (self.clone(), pid.to_string());
+        let me = self.clone();
         tokio::spawn(async move {
-            let Ok(send_id) = me.begin_send(&pid, files, label).await else { return };
+            let send_id = match me.begin_send(&pid, files, label.clone(), pin).await {
+                Ok(id) => id,
+                Err((StatusCode::UNAUTHORIZED, _)) => {
+                    let mut st = me.st();
+                    if st.pin_wait.len() > 16 {
+                        st.pin_wait.clear();
+                    }
+                    st.pin_wait.insert(pid, PinWait { found, label, at: Instant::now() });
+                    return;
+                }
+                Err(_) => return,
+            };
             let sent = me.counter(&send_id);
             for (i, (path, _, size)) in found.into_iter().enumerate() {
                 let Ok(file) = tokio::fs::File::open(&path).await else {
@@ -743,6 +806,36 @@ impl Room {
                 }
             }
         });
+    }
+
+    /// The person typed the other device's PIN for a send that was waiting for it.
+    fn retry_with_pin(&self, send_id: &str, pin: String) -> bool {
+        let pid = {
+            let st = self.st();
+            match st.outgoing.get(send_id) {
+                Some(o) if o.state == "pin" => o.peer_pid.clone(),
+                _ => return false,
+            }
+        };
+        let wait = self.st().pin_wait.remove(&pid).filter(|w| w.at.elapsed() < Duration::from_secs(600));
+        let Some(w) = wait else { return false };
+        self.st().outgoing.remove(send_id);
+        self.spawn_send(pid, w.found, w.label, Some(pin));
+        true
+    }
+
+    /// Send files and folders that are already on this PC (native picker or drop from Explorer / Finder).
+    pub(super) async fn send_paths(&self, pid: &str, paths: Vec<PathBuf>) -> Result<usize, (StatusCode, &'static str)> {
+        if self.find_peer(pid).is_none() {
+            return Err((StatusCode::NOT_FOUND, "peer-gone"));
+        }
+        let found = walk_paths(paths).await;
+        if found.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "nothing-to-send"));
+        }
+        let label = if found.len() == 1 { found[0].1.clone() } else { format!("{} files", found.len()) };
+        let n = found.len();
+        self.spawn_send(pid.to_string(), found, label, None);
         Ok(n)
     }
 
@@ -816,6 +909,26 @@ impl Room {
                     err(StatusCode::NOT_FOUND, "gone")
                 }
             }
+            ("POST", ["sends", id, "pin"]) if wellformed_id(id) => {
+                let v = read_json(body, 1024).await.unwrap_or_default();
+                let pin = clean(v["pin"].as_str().unwrap_or(""), 16);
+                if !pin.is_empty() && self.retry_with_pin(id, pin) {
+                    json_resp(StatusCode::OK, json!({ "ok": true }))
+                } else {
+                    err(StatusCode::NOT_FOUND, "gone")
+                }
+            }
+            ("POST", ["pin"]) => {
+                let v = read_json(body, 1024).await.unwrap_or_default();
+                let pin = clean(v["pin"].as_str().unwrap_or(""), 16);
+                if !pin.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return err(StatusCode::BAD_REQUEST, "bad-pin");
+                }
+                self.st().pin = pin.clone();
+                self.save();
+                self.notify();
+                json_resp(StatusCode::OK, json!({ "pin": pin }))
+            }
             ("POST", ["offers", id, action]) if wellformed_id(id) && matches!(*action, "accept" | "decline") => {
                 let tx = {
                     let mut st = self.st();
@@ -860,7 +973,8 @@ impl Room {
                 }
                 let label = clean(v["label"].as_str().unwrap_or(""), 80);
                 let label = if label.is_empty() { format!("{} files", files.len()) } else { label };
-                match self.begin_send(pid, files, label).await {
+                let pin = v["pin"].as_str().map(|p| clean(p, 16));
+                match self.begin_send(pid, files, label, pin).await {
                     Ok(id) => json_resp(StatusCode::OK, json!({ "sendId": id })),
                     Err((code, e)) => err(code, e),
                 }

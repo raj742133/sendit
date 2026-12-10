@@ -59,6 +59,7 @@ try {
   ok('B discovers A');
   assert.ok(/^[0-9a-f]{16}$/.test(peerOfA.id) && peerOfA.ip); ok('peers carry an opaque id and an address');
 
+  assert.equal(peerOfA.secure, true); ok('the peer announced HTTPS, so sends to it are encrypted and pinned');
   // A sends one file to B; B accepts
   const offer = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: JSON.stringify({ label: 'hello.txt', files: [{ id: 'f1', name: 'hello.txt', size: 5 }] }) });
   const pending = await until(async () => (await B.snap()).nearby.offers[0], 'offer reaches B');
@@ -74,6 +75,7 @@ try {
   const sb = await B.snap();
   assert.ok(sb.items.some((i) => i.name === 'hello.txt' && i.fromName)); ok('it shows up in B\'s Arrivals');
   assert.equal((await A.snap()).nearby.sends[0].state, 'done'); ok('A marks the send as done');
+  assert.equal((await A.snap()).nearby.sends[0].secure, true); ok('the finished send went over HTTPS');
 
   // decline
   const o2 = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: JSON.stringify({ files: [{ id: 'f1', name: 'no.txt', size: 1 }] }) });
@@ -118,6 +120,48 @@ try {
   assert.notEqual(up, 200); ok('the upload stops when cancelled');
   assert.equal((await A.snap()).nearby.sends.find((x) => x.id === s4.sendId).state, 'cancelled'); ok('state stays cancelled, not failed');
   assert.ok(!fs.existsSync(path.join(B.recv, 'big.bin'))); ok('no partial file is left under the real name on B');
+
+  // PIN on the receiving device
+  r = await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: 'bad pin!' }) });
+  assert.equal(r.status, 400); ok('a PIN must be letters and digits only');
+  r = await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: '4821' }) });
+  assert.equal(r.status, 200); assert.equal((await B.snap()).nearby.pin, '4821'); ok('the host can set a PIN');
+  const offerBody = (extra = {}) => JSON.stringify({ label: 'p.txt', files: [{ id: 'f1', name: 'p.txt', size: 1 }], ...extra });
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: offerBody() });
+  assert.equal(r.status, 401); assert.equal((await r.json()).error, 'pin-required'); ok('an offer without the PIN is refused with "pin required"');
+  assert.equal((await B.snap()).nearby.offers.length, 0); ok('nothing reaches the receivers screen without the PIN');
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: offerBody({ pin: '0000' }) });
+  assert.equal(r.status, 401); ok('a wrong PIN is refused');
+  assert.equal((await A.snap()).nearby.sends[0].state, 'pin'); ok('the sender shows that it needs a PIN');
+  const o5 = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: offerBody({ pin: '4821' }) });
+  const p5 = await until(async () => (await B.snap()).nearby.offers[0], 'offer with right pin');
+  await fetch(B.api(`host/offers/${p5.id}/decline`), { method: 'POST', headers: B.H() });
+  assert.equal((await o5).status, 403); ok('the right PIN gets through to the receiver, who still decides');
+
+  // send from a path on A's disk: waits for the PIN, then goes on once it is typed
+  const pf = path.join(tmp, 'pin-me.txt'); fs.writeFileSync(pf, 'secret');
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/send-paths`), { method: 'POST', headers: A.H(), body: JSON.stringify({ paths: [pf] }) });
+  assert.equal(r.status, 200);
+  const waiting = await until(async () => (await A.snap()).nearby.sends.find((x) => x.state === 'pin'), 'send waits for PIN');
+  r = await fetch(A.api(`host/sends/${waiting.id}/pin`), { method: 'POST', headers: A.H(), body: JSON.stringify({ pin: '9999' }) });
+  assert.equal(r.status, 200);
+  const waiting2 = await until(async () => (await A.snap()).nearby.sends.find((x) => x.state === 'pin' && x.id !== waiting.id), 'still waiting after a wrong PIN');
+  ok('a wrong PIN keeps the files waiting');
+  r = await fetch(A.api(`host/sends/${waiting2.id}/pin`), { method: 'POST', headers: A.H(), body: JSON.stringify({ pin: '4821' }) });
+  assert.equal(r.status, 200);
+  const p6 = await until(async () => (await B.snap()).nearby.offers[0], 'offer after PIN');
+  await fetch(B.api(`host/offers/${p6.id}/accept`), { method: 'POST', headers: B.H() });
+  await until(() => fs.existsSync(path.join(B.recv, 'pin-me.txt')), 'file arrives');
+  assert.equal(fs.readFileSync(path.join(B.recv, 'pin-me.txt'), 'utf8'), 'secret'); ok('after the right PIN the waiting files are sent');
+
+  // guessing is slowed down (5 wrong tries a minute per address)
+  const lsBase = `${B.origin}/api/localsend/v2`;
+  const lsInfo = { alias: 'guesser', version: '2.0', deviceType: 'mobile', fingerprint: 'guess-fp', port: 1, protocol: 'http' };
+  let last;
+  for (let i = 0; i < 6; i++) last = await fetch(`${lsBase}/prepare-upload?pin=${1000 + i}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ info: lsInfo, files: { a: { id: 'a', fileName: 'x', size: 1 } } }) });
+  assert.equal(last.status, 429); ok('repeated wrong PINs are rate limited');
+  r = await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: '' }) });
+  assert.equal(r.status, 200); assert.equal((await B.snap()).nearby.pin, ''); ok('the PIN can be turned off');
 
   // folder + native-protocol client (what a LocalSend app does), raw
   const base = `${B.origin}/api/localsend/v2`;

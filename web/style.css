@@ -575,6 +575,13 @@ input, textarea { caret-color: var(--alert); }
 .peer__status[data-state="bad"] { color: var(--alert); }
 .peer__status[data-state="bad"]::before { content: "!"; grid-row: 1; grid-column: 1; width: 18px; height: 18px; border-radius: 50%; background: var(--alert); color: var(--on-alert); font: 700 13px/18px var(--ui); text-align: center; }
 .peer__msg { grid-row: 1; grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+.pinbox { display: inline-flex; align-items: center; gap: 8px; }
+.pinbox .label { margin: 0; }
+.pinbox input { width: 8.5em; font: 600 14px var(--mono, monospace); letter-spacing: 0.08em; padding: 5px 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: transparent; color: var(--fg); }
+.pinbox input:focus-visible { outline: 2px solid var(--btn-bg); outline-offset: 1px; }
+.peer__pin { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
+.peer__pin[hidden] { display: none; }
+.peer__pin input { flex: 1; min-width: 0; max-width: 11em; font: 600 14px var(--mono, monospace); letter-spacing: 0.08em; padding: 6px 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: transparent; color: var(--fg); }
 .peer__cancel { grid-row: 1; grid-column: 3; }
 .peer__cancel[hidden] { display: none; }
 .bar { grid-column: 1 / -1; position: relative; height: 6px; border-radius: 999px; background: var(--rule); overflow: hidden; }
