@@ -1011,6 +1011,20 @@ impl Room {
                     err(StatusCode::NOT_FOUND, "gone")
                 }
             }
+            ("POST", ["context-menu"]) => {
+                let v = read_json(body, 256).await.unwrap_or_default();
+                if self.0.hooks.pick.is_none() || !util::shell_menu::available() {
+                    return err(StatusCode::NOT_IMPLEMENTED, "unsupported");
+                }
+                let on = v["on"].as_bool().unwrap_or(false);
+                let ok = tokio::task::spawn_blocking(move || util::shell_menu::set(on)).await.unwrap_or(false);
+                self.notify();
+                if ok {
+                    json_resp(StatusCode::OK, json!({ "on": on }))
+                } else {
+                    err(StatusCode::INTERNAL_SERVER_ERROR, "failed")
+                }
+            }
             ("POST", ["pin"]) => {
                 let v = read_json(body, 1024).await.unwrap_or_default();
                 let pin = clean(v["pin"].as_str().unwrap_or(""), 16);

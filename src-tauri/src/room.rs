@@ -596,6 +596,7 @@ impl Room {
             snap["host"] = json!({ "receiveDir": st.receive_dir, "native": self.0.hooks.pick.is_some(), "canChooseFolder": self.0.hooks.choose_folder.is_some() });
             snap["nearby"] = Self::nearby_snapshot(&st);
             snap["update"] = self.update_snapshot(&st);
+            snap["shell"] = json!({ "can": self.0.hooks.pick.is_some() && util::shell_menu::available(), "on": self.0.hooks.pick.is_some() && util::shell_menu::enabled() });
         }
         Some(snap)
     }

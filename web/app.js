@@ -1010,6 +1010,9 @@ function renderUpdate(s) {
   const u = s.me.host && s.update;
   $('ver').textContent = u ? u.current : '';
   $('up-check').hidden = !u;
+  const sh = s.me.host && s.shell;
+  $('shell-toggle').hidden = !(sh && sh.can);
+  if (sh && sh.can) $('shell-toggle').textContent = sh.on ? 'Remove from right-click menu' : 'Add to right-click menu';
   if (!u) { el.hidden = true; return; }
   const live = ['available', 'downloading', 'ready', 'error'].includes(u.state) && u.latest;
   el.hidden = !live || (u.state === 'available' && (upDismissed === u.latest || u.skipped));
@@ -1060,6 +1063,11 @@ function openExternal(url) {
   if (hostNative) api('host/open-url', { method: 'POST', body: JSON.stringify({ url }) });
   else window.open(url, '_blank', 'noopener');
 }
+$('shell-toggle').addEventListener('click', async () => {
+  const on = state && state.shell && !state.shell.on;
+  const r = await api('host/context-menu', { method: 'POST', body: JSON.stringify({ on }) }).catch(() => null);
+  toast(r && r.ok ? (on ? 'Added. Right-click a file or folder in Explorer, then Send with SendIt.' : 'Removed from the right-click menu.') : 'Could not change the right-click menu.');
+});
 $('up-check').addEventListener('click', async () => {
   const b = $('up-check');
   b.disabled = true; b.textContent = 'Checking…';

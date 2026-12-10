@@ -63,13 +63,14 @@ sequenceDiagram
 
 | | |
 |---|---|
-| **Nearby devices** | Finds SendIt and LocalSend apps on the same network by itself (LocalSend v2 protocol, multicast). Send files or folders to a card; the receiver must accept every transfer. A running send shows speed and time left and can be cancelled from the card. A switch turns visibility off. |
+| **Nearby devices** | Finds SendIt and LocalSend apps on the same network by itself (LocalSend v2 protocol, multicast). Send files or folders to a card; the receiver must accept every transfer. A running send shows speed and time left and can be cancelled from the card. Transfers to HTTPS devices are encrypted and pinned to the announced certificate. Send a text or the clipboard with the **Text** button; it arrives as a note. An optional PIN protects you from strangers. A switch turns visibility off. |
 | **Two-way drag and drop** | Files and whole folders, either direction. Large files stream straight to disk instead of sitting in memory. |
 | **Private by default** | A random 128-bit secret in the link, plus the host must approve every new device. |
 | **Notes and links** | Paste text, a link or a snippet and it arrives as a note with a Copy button. Paste a screenshot with `Ctrl+V` and it is sent as a file. |
 | **Folders as `.zip`** | A folder lands as a folder on the host. Guests get it back as a streamed zip. |
 | **QR code** | Scan from a phone on the same Wi-Fi. Pick which network adapter's address to encode if you have several. |
 | **Updates in the app** | Checks GitHub for a newer release, shows a banner, and **Update now** downloads, verifies the checksum and the author's signature, and installs it. You can read what changed in the banner or skip a version. Not available when the exe sits in a protected folder like Program Files; it then links to the release page. |
+| **Right-click menu (Windows)** | The footer button **Add to right-click menu** adds **Send with SendIt** to Explorer's menu for files and folders (this Windows user only, no admin rights). Whatever you pick joins your Send list, ready for the private link or a nearby device. **Remove from right-click menu** undoes it. |
 | **Tray app** | Closing the window keeps the link alive. Native notifications for join requests and arrivals. One instance at a time. |
 | **Native touches on the host** | File and folder pickers, drop straight from Explorer, **Show in folder** for anything received. |
 | **No file overwrites** | Name clashes become `report (1).pdf`. Windows-reserved and illegal names are sanitised. |
@@ -124,7 +125,7 @@ Under 860 px the two sheets collapse into a **Send / Arrivals** tab switch, with
 
 </div>
 
-**Windows:** one file, about 5 MB. Double-click it and it runs. Allow it through the firewall on private networks if Windows asks. It is not code-signed, so SmartScreen may say "unknown publisher": choose **More info**, then **Run anyway**. Next time, the app tells you when a newer version is out and can update itself.
+**Windows:** one file, about 7 MB. Double-click it and it runs. Allow it through the firewall on private networks if Windows asks. It is not code-signed, so SmartScreen may say "unknown publisher": choose **More info**, then **Run anyway**. Next time, the app tells you when a newer version is out and can update itself.
 
 <a id="macos"></a>
 
@@ -170,7 +171,7 @@ Received files are saved to `Downloads\SendIt` by default. Change it at the bott
 | Nearby: accept first | Every incoming offer waits for the host to press **Accept**. Nothing is written before that, tokens are per file and single use, the sender's address must match, requests from web pages (an `Origin` header) are refused, and spam is limited (4 pending offers, 8 per minute per address). |
 | Nearby: opt out | **Visible to nearby devices** off stops announcing and stops answering. Files from nearby devices are never shown to browser guests. |
 
-**Known limits.** Nearby transfers use LocalSend's plain HTTP mode, so they are not encrypted either; sending to a LocalSend device that insists on HTTPS works, but PIN-protected devices are not supported yet. Traffic is plain HTTP, so anyone sniffing your Wi-Fi could read it. That is fine at home and not fine on public Wi-Fi. Zip downloads use the classic zip format, so a single folder download is capped at 4 GB. Resuming an interrupted transfer is not supported.
+**Known limits.** Nearby transfers between SendIt and other devices that announce HTTPS are encrypted: each install keeps one self-signed certificate, and a sender only talks to the certificate the device announced. A device that announces plain HTTP is shown as "not encrypted" on its card. The first announcement on the network is not authenticated, and a receiver cannot tell who a sender really is (LocalSend senders show no certificate), so every offer still needs your Accept and there is no auto-accept. The private-link page for browsers is plain HTTP, so anyone sniffing your Wi-Fi could read it; that is fine at home and not fine on public Wi-Fi. An optional **PIN** (nearby panel) makes senders type a code before you even see their offer; wrong guesses are limited to 5 a minute. Zip downloads use the classic zip format, so a single folder download is capped at 4 GB. Resuming an interrupted transfer is not supported.
 
 ## Architecture
 

@@ -30,6 +30,29 @@ fn notify(app: &AppHandle, title: &str, body: &str, only_if_hidden: bool) {
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
+/// Files and folders passed on the command line (the Explorer "Send with SendIt" entry) join the Send list.
+fn add_paths_from_args(app: &AppHandle, args: &[String], cwd: Option<&str>) {
+    let paths: Vec<std::path::PathBuf> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(|a| match cwd {
+            Some(c) if !std::path::Path::new(a).is_absolute() => std::path::Path::new(c).join(a),
+            _ => std::path::PathBuf::from(a),
+        })
+        .filter(|p| p.exists())
+        .take(200)
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(st) = app.try_state::<AppState>() {
+        let room = st.room.clone();
+        tauri::async_runtime::spawn(async move {
+            room.add_local_paths(paths).await;
+        });
+    }
+}
+
 fn show_main(app: &AppHandle) {
     match app.get_webview_window("main") {
         Some(w) => {
@@ -119,7 +142,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn main() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            add_paths_from_args(app, &args[1.min(args.len())..], Some(cwd.as_str()));
+            show_main(app)
+        }))
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
@@ -191,6 +217,8 @@ fn main() {
 
             build_tray(&handle)?;
             create_window(&handle)?;
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            add_paths_from_args(&handle, &args, None);
             Ok(())
         })
         .build(tauri::generate_context!())

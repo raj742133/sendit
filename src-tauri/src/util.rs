@@ -141,6 +141,53 @@ pub fn open_folder(dir: &Path) {
     }
 }
 
+/// The "Send with SendIt" entry in the Windows Explorer right-click menu (this user only, no admin needed).
+#[cfg(windows)]
+pub mod shell_menu {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const KEYS: [&str; 2] = [r"HKCU\Software\Classes\*\shell\SendIt", r"HKCU\Software\Classes\Directory\shell\SendIt"];
+
+    fn reg(args: &[&str]) -> bool {
+        Command::new("reg").args(args).creation_flags(0x0800_0000).output().map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    pub fn available() -> bool {
+        true
+    }
+
+    pub fn enabled() -> bool {
+        KEYS.iter().all(|k| reg(&["query", &format!(r"{k}\command")]))
+    }
+
+    pub fn set(on: bool) -> bool {
+        if !on {
+            return KEYS.iter().all(|k| reg(&["delete", k, "/f"]) || !reg(&["query", k]));
+        }
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let exe = exe.display().to_string();
+        KEYS.iter().all(|k| {
+            reg(&["add", k, "/ve", "/d", "Send with SendIt", "/f"])
+                && reg(&["add", k, "/v", "Icon", "/d", &format!("\"{exe}\",0"), "/f"])
+                && reg(&["add", &format!(r"{k}\command"), "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub mod shell_menu {
+    pub fn available() -> bool {
+        false
+    }
+    pub fn enabled() -> bool {
+        false
+    }
+    pub fn set(_on: bool) -> bool {
+        false
+    }
+}
+
 /// Open a web address in the default browser. Callers must pass only addresses they allow.
 pub fn open_url(url: &str) {
     #[cfg(windows)]
@@ -201,5 +248,22 @@ mod tests {
         let taken = |n: &str| n == "a.txt" || n == "a (1).txt";
         assert_eq!(unique_name("a.txt", taken), "a (2).txt");
         assert_eq!(unique_name("b.txt", taken), "b.txt");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod shell_menu_tests {
+    use super::shell_menu;
+
+    #[test]
+    fn menu_entry_can_be_added_and_removed() {
+        let was = shell_menu::enabled();
+        assert!(shell_menu::set(true), "add");
+        assert!(shell_menu::enabled());
+        assert!(shell_menu::set(false), "remove");
+        assert!(!shell_menu::enabled());
+        if was {
+            let _ = shell_menu::set(true);
+        }
     }
 }
