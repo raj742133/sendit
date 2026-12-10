@@ -38,7 +38,7 @@ jobs:
           mkdir -p out
           cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg "out/SendIt-$v-macos-universal.dmg"
           cp "out/SendIt-$v-macos-universal.dmg" out/SendIt.dmg
-          (cd out && shasum -a 256 "SendIt-$v-macos-universal.dmg" > SHA256SUMS.txt)
+          (cd out && shasum -a 256 "SendIt-$v-macos-universal.dmg" > SHA256SUMS-macos.txt && shasum -a 256 SendIt.dmg | sed "s/  / */" > SendIt.dmg.sha256)
           echo "version=$v" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
@@ -47,4 +47,4 @@ jobs:
       - name: Attach to the release
         if: github.event_name == 'push' || inputs.attach_to_release
         env: { GH_TOKEN: '${{ github.token }}' }
-        run: gh release upload "v${{ steps.name.outputs.version }}" out/SendIt.dmg out/SHA256SUMS.txt --clobber
+        run: gh release upload "v${{ steps.name.outputs.version }}" out/SendIt.dmg out/SendIt.dmg.sha256 out/SHA256SUMS-macos.txt --clobber

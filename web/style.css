@@ -590,6 +590,19 @@ input, textarea { caret-color: var(--alert); }
 .slip__timer { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: var(--btn-bg); transform-origin: left; animation: timer var(--left, 60s) linear forwards; }
 .slip--out { animation: peerOut 180ms var(--ease-out) both; }
 
+/* ---- update band ---- */
+.updateband { border-color: var(--btn-bg); }
+.updateband[hidden] { display: none; }
+.updateband .slip__txt { display: grid; gap: 3px; }
+.up-sub { color: var(--fg-2); font-size: 14.5px; }
+.updateband .bar { margin-top: 6px; max-width: 420px; }
+.btn--ghost-quiet { background: transparent; border-color: transparent; color: var(--fg-2); }
+.btn--ghost-quiet:hover { color: var(--fg); background: var(--sheet-a-2); }
+.btn:disabled { opacity: 0.6; cursor: default; }
+.foot__v { font: 500 13px/1 var(--typed); }
+.foot__btn { border: 0; background: transparent; font: 500 14px/1.2 var(--ui); cursor: pointer; }
+.foot__btn[hidden] { display: none; }
+
 /* ---- footer / about ---- */
 .foot { display: flex; align-items: center; justify-content: center; gap: 4px 12px; flex-wrap: wrap; padding: 10px 0 0; font-size: 14px; color: var(--fg-2); }
 .join .foot { padding-top: 0; }

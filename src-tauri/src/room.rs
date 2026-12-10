@@ -30,7 +30,9 @@ use crate::util::{self, content_disposition, lan_addresses, safe_rel_path, safe_
 use crate::zip::{write_zip, zip_fits, Entry};
 
 mod nearby;
+mod update;
 use nearby::{Offer, Outgoing, Peer};
+use update::Update;
 
 pub const DEFAULT_PORT: u16 = 47821;
 const MAX_TEXT: usize = 256 * 1024;
@@ -57,6 +59,8 @@ pub enum RoomEvent {
     /// A nearby device wants to send files and is waiting for the host to accept.
     Offer { from_name: String, files: usize, bytes: u64 },
     Rotated,
+    /// An update was installed; the app should exit so the new version can start.
+    Quit,
 }
 
 pub type PickFn = Arc<dyn Fn(PickKind) -> BoxFuture<'static, Vec<PathBuf>> + Send + Sync>;
@@ -182,6 +186,7 @@ struct State_ {
     offers: HashMap<String, Offer>,
     outgoing: HashMap<String, Outgoing>,
     offer_hits: HashMap<IpAddr, Vec<Instant>>,
+    update: Update,
 }
 
 struct Inner {
@@ -372,6 +377,7 @@ impl Room {
                 offers: HashMap::new(),
                 outgoing: HashMap::new(),
                 offer_hits: HashMap::new(),
+                update: Update::default(),
             }),
             tx,
             shutdown: Mutex::new(None),
@@ -467,6 +473,7 @@ impl Room {
         });
         *self.0.shutdown.lock().unwrap() = Some((stop_tx, handle));
         self.start_nearby();
+        self.start_update_checks();
         Ok(self.info())
     }
 
@@ -536,6 +543,7 @@ impl Room {
         if d.host {
             snap["host"] = json!({ "receiveDir": st.receive_dir, "native": self.0.hooks.pick.is_some(), "canChooseFolder": self.0.hooks.choose_folder.is_some() });
             snap["nearby"] = Self::nearby_snapshot(&st);
+            snap["update"] = self.update_snapshot(&st);
         }
         Some(snap)
     }

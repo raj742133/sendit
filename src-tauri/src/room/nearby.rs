@@ -743,6 +743,10 @@ impl Room {
 
 const OPEN_OK: &[&str] = &["https://github.com/raj742133", "https://github.com/raj742133/sendit"];
 
+fn open_allowed(u: &str) -> bool {
+    OPEN_OK.contains(&u) || (u.starts_with(super::update::PAGE_PREFIX) && !u.contains("..") && u.len() < 200 && u.chars().all(|c| c.is_ascii_alphanumeric() || "/:.-_".contains(c)))
+}
+
 impl Room {
     pub(super) async fn host_nearby(&self, m: &str, parts: &[&str], _q: &HashMap<String, String>, headers: &HeaderMap, body: Body) -> Response<Body> {
         match (m, parts) {
@@ -844,13 +848,14 @@ impl Room {
             ("POST", ["open-url"]) => {
                 let v = read_json(body, 1024).await.unwrap_or_default();
                 match v["url"].as_str() {
-                    Some(u) if OPEN_OK.contains(&u) => {
+                    Some(u) if open_allowed(u) => {
                         util::open_url(u);
                         json_resp(StatusCode::OK, json!({ "ok": true }))
                     }
                     _ => err(StatusCode::BAD_REQUEST, "not-allowed"),
                 }
             }
+            ("POST", ["update", rest @ ..]) => self.host_update("POST", rest).await,
             _ => err(StatusCode::NOT_FOUND, "unknown"),
         }
     }

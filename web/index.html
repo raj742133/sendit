@@ -108,6 +108,20 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <span id="gb-me" class="gb-me"></span>
   </section>
 
+  <section id="update" class="slip updateband" hidden aria-live="polite">
+    <span class="peer__icon peer__icon--lg"><svg class="ic"><use href="#i-down"/></svg></span>
+    <div class="slip__txt">
+      <b id="up-title">A new version is out</b>
+      <span id="up-sub" class="up-sub"></span>
+      <div id="up-bar" class="bar" hidden><i></i></div>
+    </div>
+    <div class="slip__btns" id="up-btns">
+      <button id="up-go" class="btn btn--primary" type="button"></button>
+      <button id="up-notes" class="btn" type="button">What changed</button>
+      <button id="up-later" class="btn btn--ghost-quiet" type="button">Later</button>
+    </div>
+  </section>
+
   <section id="requests" class="requests" aria-live="polite"></section>
   <section id="offers" class="requests offers" aria-live="assertive"></section>
 
@@ -184,7 +198,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     </section>
   </div>
 
-  <footer class="foot"><a class="foot__a" href="https://github.com/raj742133" target="_blank" rel="noopener noreferrer" data-ext><svg class="ic"><use href="#i-github"/></svg><span>Made by <b>raj742133</b></span></a><span class="foot__sep" aria-hidden="true">/</span><a class="foot__a" href="https://github.com/raj742133/sendit" target="_blank" rel="noopener noreferrer" data-ext>Open source on GitHub</a></footer>
+  <footer class="foot"><a class="foot__a" href="https://github.com/raj742133" target="_blank" rel="noopener noreferrer" data-ext><svg class="ic"><use href="#i-github"/></svg><span>Made by <b>raj742133</b></span></a><span class="foot__sep" aria-hidden="true">/</span><a class="foot__a" href="https://github.com/raj742133/sendit" target="_blank" rel="noopener noreferrer" data-ext>Open source on GitHub</a><span class="foot__sep" aria-hidden="true">/</span><span class="foot__v">v<span id="ver">?</span></span><button id="up-check" class="foot__a foot__btn" type="button" hidden>Check for updates</button></footer>
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>

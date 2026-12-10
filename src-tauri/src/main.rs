@@ -167,6 +167,7 @@ fn main() {
                     &format!("{files} file{} · {}. Open SendIt to accept.", if files == 1 { "" } else { "s" }, human_bytes(bytes)),
                     true,
                 ),
+                RoomEvent::Quit => h2.exit(0),
                 RoomEvent::Rotated => {
                     let h3 = h2.clone();
                     let _ = h2.run_on_main_thread(move || {

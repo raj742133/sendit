@@ -193,6 +193,7 @@ function setState(s) {
   renderRequests(s);
   renderOffers(s);
   renderNearby(s);
+  renderUpdate(s);
   renderLists(s);
   renderFolder(s);
   updateTitle();
@@ -917,6 +918,69 @@ async function pickForPeer(id, kind) {
 }
 $('peer-file-input').addEventListener('change', (e) => { sendFilesToPeer(e.target.dataset.peer, [...e.target.files].map((f) => ({ file: f, rel: '' }))); e.target.value = ''; });
 $('peer-folder-input').addEventListener('change', (e) => { sendFilesToPeer(e.target.dataset.peer, [...e.target.files].map((f) => ({ file: f, rel: f.webkitRelativePath || f.name }))); e.target.value = ''; });
+
+// ---- updates (from GitHub Releases; the app checks on its own and the host decides) ----
+const UP_ERR = {
+  offline: 'Could not reach GitHub.', 'github-error': 'GitHub did not answer. Try again later.', 'no-release': 'No release found yet.', 'bad-response': 'GitHub sent something unexpected.',
+  'checksum-mismatch': 'The download did not match its checksum, so it was not installed.', 'no-checksum': 'This release has no checksum file, so SendIt will not install it. Download it from the release page.',
+  'download-failed': 'The download failed. Try again.', disk: 'Could not write the download to disk.', 'too-big': 'The download is larger than expected, so it was stopped.', spawn: 'Could not start the installer step.',
+};
+let upDismissed = sessionStorage.getItem('sendit-up-later') || '';
+function renderUpdate(s) {
+  const el = $('update');
+  const u = s.me.host && s.update;
+  $('ver').textContent = u ? u.current : '';
+  $('up-check').hidden = !u;
+  if (!u) { el.hidden = true; return; }
+  const live = ['available', 'downloading', 'ready', 'error'].includes(u.state) && u.latest;
+  el.hidden = !live || (u.state === 'available' && upDismissed === u.latest);
+  if (el.hidden) return;
+  const pct = u.size ? Math.min(1, u.done / u.size) : 0;
+  const go = $('up-go');
+  $('up-bar').hidden = u.state !== 'downloading';
+  $('up-bar').querySelector('i').style.setProperty('--p', pct);
+  $('up-notes').hidden = !u.page;
+  $('up-later').hidden = u.state !== 'available';
+  go.disabled = u.state === 'downloading' || u.state === 'ready';
+  if (u.state === 'downloading') {
+    $('up-title').textContent = `Downloading SendIt ${u.latest}`;
+    $('up-sub').textContent = `${Math.round(pct * 100)}%  ·  ${fmtSize(u.done)} of ${fmtSize(u.size)}`;
+    go.textContent = 'Downloading…';
+  } else if (u.state === 'ready') {
+    $('up-title').textContent = u.restarting ? 'Restarting into the new version…' : 'Downloaded and checked';
+    $('up-sub').textContent = u.restarting ? 'SendIt closes for a moment and comes back by itself.' : 'Open the downloaded disk image and drag SendIt to Applications.';
+    go.textContent = 'Installing…';
+  } else if (u.state === 'error') {
+    $('up-title').textContent = 'The update did not finish';
+    $('up-sub').textContent = UP_ERR[u.error] || 'Something went wrong.';
+    go.textContent = 'Try again';
+  } else {
+    $('up-title').textContent = `SendIt ${u.latest} is out`;
+    $('up-sub').textContent = `You have ${u.current}.${u.canInstall ? '' : ' Download it from the release page.'}`;
+    go.textContent = u.canInstall ? 'Update now' : 'Get it';
+  }
+  go.onclick = () => {
+    if (u.canInstall && !(u.state === 'error' && !u.latest)) api('host/update/install', { method: 'POST' }).then(async (r) => { if (!r.ok) toast(UP_ERR[(await r.json().catch(() => ({}))).error] || 'Could not start the update. Open the release page instead.'); });
+    else openExternal(u.page);
+  };
+  $('up-notes').onclick = () => openExternal(u.page);
+  $('up-later').onclick = () => { upDismissed = u.latest; sessionStorage.setItem('sendit-up-later', u.latest); el.hidden = true; };
+}
+function openExternal(url) {
+  if (hostNative) api('host/open-url', { method: 'POST', body: JSON.stringify({ url }) });
+  else window.open(url, '_blank', 'noopener');
+}
+$('up-check').addEventListener('click', async () => {
+  const b = $('up-check');
+  b.disabled = true; b.textContent = 'Checking…';
+  const r = await api('host/update/check', { method: 'POST' }).catch(() => null);
+  b.disabled = false; b.textContent = 'Check for updates';
+  if (!r || !r.ok) return toast('Could not check for updates.');
+  const u = await r.json();
+  if (u.state === 'none') toast(`You have the latest version (${u.current}).`);
+  else if (u.state === 'error') toast(UP_ERR[u.error] || 'Could not check for updates.');
+  else if (u.state === 'available') { upDismissed = ''; sessionStorage.removeItem('sendit-up-later'); }
+});
 
 // ---- desktop shell hooks (the Tauri window calls these; a plain browser never does) ----
 const cssPoint = (x, y) => [x / (window.devicePixelRatio || 1), y / (window.devicePixelRatio || 1)];
