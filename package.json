@@ -1,0 +1,26 @@
+{
+  "name": "sendit",
+  "productName": "SendIt",
+  "version": "1.0.0",
+  "description": "Send files between your laptops over the same Wi-Fi. Private link, drag and drop, both directions.",
+  "author": "SendIt",
+  "private": true,
+  "scripts": {
+    "tauri": "tauri",
+    "start": "tauri dev",
+    "dist": "tauri build",
+    "serve": "cargo run --manifest-path src-tauri/Cargo.toml --bin sendit-cli",
+    "test": "node scripts/e2e.mjs",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "build": "tauri build --no-bundle",
+    "media": "node scripts/capture.mjs && python scripts/make_gifs.py"
+  },
+  "devDependencies": {
+    "@fontsource/barlow-condensed": "^5.3.1",
+    "@fontsource/barlow-semi-condensed": "^5.3.1",
+    "@fontsource/courier-prime": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "@tauri-apps/cli": "^2.13.0"
+  },
+  "dependencies": {}
+}

@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#2a3099" id="meta-theme">
+<title>SendIt</title>
+<link rel="icon" href="/favicon.png" type="image/png">
+<link rel="stylesheet" href="/s/style.css">
+</head>
+<body>
+<!--
+THESIS: SendIt is a two-copy consignment note: you write on the top sheet, the carbon lands on the second. It refuses the rounded-card dropzone and the transfer-list-with-progress-ring.
+OWN-WORLD: cold desk-grey ground; paper sheet and a full-strength canary second sheet; one ultramarine ink for all type, rules and the link block; vermilion only for things that need the person; condensed grotesque labels, typewriter data; rubber-stamp states.
+STORY: the visitor sees where to drop, gets the link to the other laptop in one click, and watches arrivals stamp onto the yellow copy.
+FIRST VIEWPORT: ink link block full width under a slim masthead; below it, a paper SEND sheet with a crop-marked drop box at left, a canary ARRIVALS sheet at right.
+FORM: tabbed two-copy form, direction 5 of my ordered list, seed 2edd8720. Themes: waybill, carbon, gate, plain share one token set (style.css).
+FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance.
+-->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 15V4M7 8l5-5 5 5M5 20h14"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-qr" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="6" height="6" rx="1"/><rect x="14.5" y="3.5" width="6" height="6" rx="1"/><rect x="3.5" y="14.5" width="6" height="6" rx="1"/><path d="M14.5 14.5h2.5v2.5h-2.5zM19 19h1.5v1.5H19zM14.5 19.5v1M19 14.5v1.5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 5h14v10l-4 4H5zM15 19v-4h4M8.5 9.5h7M8.5 13h4"/></symbol>
+  </defs>
+</svg>
+
+<div id="conn" class="conn" role="status" hidden>Lost the connection to the other laptop. Trying again…</div>
+
+<main id="join" class="join" hidden>
+  <div class="themes" role="radiogroup" aria-label="Theme"></div>
+  <section class="sheet sheet--paper joinsheet" aria-labelledby="join-title">
+    <div class="brand brand--solo"><img src="/favicon.png" alt="" width="36" height="36"><span>SendIt</span></div>
+    <div id="join-ask">
+      <h1 id="join-title" class="display">Join <span id="join-host" class="host-name">this room</span></h1>
+      <p class="lede">Send files to and from this computer. The person at it has to let you in first.</p>
+      <form id="join-form" class="stack" autocomplete="off">
+        <label class="field">
+          <span class="label">Name this device</span>
+          <input id="join-name" class="typed" maxlength="40" required spellcheck="false">
+        </label>
+        <button class="btn btn--primary btn--lg" type="submit">Ask to join</button>
+      </form>
+    </div>
+    <div id="join-wait" hidden>
+      <h1 class="display">Waiting to be let in</h1>
+      <p class="lede">A request with your device name is on <span class="host-name" id="wait-host"></span>’s screen. This page opens by itself once they accept.</p>
+      <span class="stamp stamp--ink" aria-hidden="true">Pending</span>
+    </div>
+    <div id="join-dead" hidden>
+      <h1 class="display">This link isn’t active</h1>
+      <p class="lede" id="dead-msg">The host closed the room or made a new link. Ask for the current one.</p>
+      <button id="dead-retry" class="btn btn--primary" type="button">Try again</button>
+    </div>
+  </section>
+</main>
+
+<div id="app" class="wrap" hidden>
+  <header class="top">
+    <div class="brand"><img src="/favicon.png" alt="" width="32" height="32"><span>SendIt</span></div>
+    <div class="top__right">
+      <div class="themes" role="radiogroup" aria-label="Theme"></div>
+      <ul id="devices" class="devices" aria-label="Devices in this room"></ul>
+    </div>
+  </header>
+
+  <section id="linkband" class="linkband on-ink" aria-labelledby="lb-label" hidden>
+    <div class="linkband__main">
+      <span id="lb-label" class="label">Open this link on the other laptop</span>
+      <a id="lb-link" class="linkband__url" href="#" rel="noreferrer"></a>
+      <p class="linkband__note">Works only on this Wi-Fi. Not encrypted, so skip it on public networks. Each new device needs your OK.</p>
+    </div>
+    <div class="linkband__actions">
+      <button id="lb-copy" class="btn btn--canary" type="button"><svg class="ic"><use href="#i-copy"/></svg>Copy link</button>
+      <button id="lb-qr" class="btn btn--ghost" type="button" aria-expanded="false" aria-controls="qrpanel"><svg class="ic"><use href="#i-qr"/></svg>QR code</button>
+      <button id="lb-new" class="btn btn--ghost" type="button" title="Make a new link. The old one and every device on it stop working."><svg class="ic"><use href="#i-refresh"/></svg>New link</button>
+    </div>
+    <div id="qrpanel" class="qrpanel" hidden>
+      <img id="qr-img" alt="QR code for the link" width="168" height="168" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">
+      <div>
+        <p class="qrpanel__t">Scan with a phone on the same Wi-Fi.</p>
+        <label class="qrpanel__sel" id="ip-wrap" hidden><span class="label">Network</span><select id="ip-sel"></select></label>
+      </div>
+    </div>
+  </section>
+
+  <section id="guestband" class="guestband" hidden>
+    <span class="label">Connected to</span>
+    <strong id="gb-host" class="host-name"></strong>
+    <span id="gb-me" class="gb-me"></span>
+  </section>
+
+  <section id="requests" class="requests" aria-live="polite"></section>
+
+  <div class="tabs" role="tablist" aria-label="Sheets">
+    <button class="tab" role="tab" id="tab-send" aria-selected="true" aria-controls="sheet-send" data-tab="send">Send</button>
+    <button class="tab" role="tab" id="tab-in" aria-selected="false" aria-controls="sheet-in" data-tab="in">Arrivals <span id="tab-badge" class="badge" hidden></span></button>
+  </div>
+
+  <div class="sheets" id="sheets" data-tab="send">
+    <section id="sheet-send" class="sheet sheet--paper" aria-labelledby="send-h" role="tabpanel">
+      <div class="sheet__head"><h2 id="send-h" class="display">Send</h2></div>
+
+      <div id="drop" class="dropbox" tabindex="0" role="button" aria-label="Drop files or a folder here, or press Enter to choose files">
+        <i class="tick tl"></i><i class="tick tr"></i><i class="tick bl"></i><i class="tick br"></i>
+        <div class="dropbox__inner">
+          <p class="dropbox__big"><span class="when-idle">Drop files or a folder here</span><span class="when-over">Let go to send</span></p>
+          <p class="dropbox__sub">They go straight to the other device. Nothing is uploaded to the internet.</p>
+          <div class="dropbox__btns">
+            <button id="pick-files" class="btn btn--primary" type="button"><svg class="ic"><use href="#i-up"/></svg>Choose files</button>
+            <button id="pick-folder" class="btn" type="button"><svg class="ic"><use href="#i-folder"/></svg>Choose folder</button>
+          </div>
+          <p class="dropbox__hint">You can also paste a screenshot or copied file with Ctrl+V.</p>
+        </div>
+        <input id="file-input" type="file" multiple hidden>
+        <input id="folder-input" type="file" webkitdirectory hidden>
+      </div>
+
+      <form id="note-form" class="note">
+        <label class="field">
+          <span class="label">Note or link</span>
+          <textarea id="note" class="typed" rows="2" placeholder="Type or paste text to hand over" spellcheck="false"></textarea>
+        </label>
+        <button class="btn" type="submit" id="note-send">Send note</button>
+      </form>
+
+      <h3 class="subhead">From this device</h3>
+      <ul id="mine" class="rows" aria-live="polite"></ul>
+      <p id="mine-empty" class="empty">Nothing sent yet.</p>
+    </section>
+
+    <section id="sheet-in" class="sheet sheet--canary" aria-labelledby="in-h" role="tabpanel">
+      <div class="sheet__head"><h2 id="in-h" class="display">Arrivals</h2><span id="in-count" class="count" hidden></span></div>
+      <ul id="theirs" class="rows" aria-live="polite"></ul>
+      <p id="theirs-empty" class="empty">
+        <span id="empty-host">Open the link on your other laptop and let it in. Whatever it sends lands here.</span>
+        <span id="empty-guest" hidden>Whatever the other device sends lands here.</span>
+      </p>
+      <div id="folderline" class="folderline" hidden>
+        <span class="label">Saved to</span>
+        <span id="folder-path" class="typed folderline__path"></span>
+        <div class="folderline__btns">
+          <button id="folder-open" class="btn btn--sm" type="button"><svg class="ic"><use href="#i-folder"/></svg>Open</button>
+          <button id="folder-change" class="btn btn--sm" type="button">Change</button>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script type="module" src="/s/app.js"></script>
+</body>
+</html>

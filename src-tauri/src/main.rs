@@ -1,0 +1,216 @@
+// SendIt desktop shell: a Tauri window around the Rust room server.
+// The window shows the same web UI every guest sees; the host extras (native pickers,
+// drop from Explorer, "show in folder") come from host-only endpoints and window events.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use sendit_core::room::{ChooseFolderFn, PickFn};
+use sendit_core::{util, Hooks, PickKind, Room, RoomEvent, RoomOptions};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, DragDropEvent, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+
+struct AppState {
+    room: Room,
+    quitting: AtomicBool,
+    hinted: AtomicBool,
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str, only_if_hidden: bool) {
+    if only_if_hidden {
+        if let Some(w) = app.get_webview_window("main") {
+            if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
+                return;
+            }
+        }
+    }
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn show_main(app: &AppHandle) {
+    match app.get_webview_window("main") {
+        Some(w) => {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        None => {
+            let _ = create_window(app);
+        }
+    }
+}
+
+fn create_window(app: &AppHandle) -> tauri::Result<()> {
+    let room = app.state::<AppState>().room.clone();
+    let url = room.info().host_url;
+    let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse().expect("valid local url")))
+        .title("SendIt")
+        .inner_size(1180.0, 780.0)
+        .min_inner_size(880.0, 620.0)
+        .center()
+        .background_color(tauri::window::Color(223, 228, 238, 255))
+        .on_navigation(|u| u.host_str() == Some("127.0.0.1"))
+        .build()?;
+
+    let handle = app.clone();
+    let w = win.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let st = handle.state::<AppState>();
+            if st.quitting.load(Ordering::Relaxed) {
+                return;
+            }
+            api.prevent_close();
+            let _ = w.hide();
+            if !st.hinted.swap(true, Ordering::Relaxed) {
+                notify(&handle, "SendIt is still running", "Your link stays active. Quit from the tray icon when you are done.", false);
+            }
+        }
+        WindowEvent::DragDrop(DragDropEvent::Enter { .. }) => {
+            let _ = w.eval("window.__sendit && window.__sendit.drag(true)");
+        }
+        WindowEvent::DragDrop(DragDropEvent::Leave) => {
+            let _ = w.eval("window.__sendit && window.__sendit.drag(false)");
+        }
+        WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+            let paths = paths.clone();
+            let room = handle.state::<AppState>().room.clone();
+            let w2 = w.clone();
+            tauri::async_runtime::spawn(async move {
+                let n = room.add_local_paths(paths).await;
+                let _ = w2.eval(format!("window.__sendit && window.__sendit.dropped({n})"));
+            });
+        }
+        _ => {}
+    });
+    Ok(())
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open SendIt", true, None::<&str>)?;
+    let folder = MenuItem::with_id(app, "folder", "Open received files", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&open, &folder, &sep, &quit])?;
+    TrayIconBuilder::new()
+        .icon(app.default_window_icon().expect("bundle icon").clone())
+        .tooltip("SendIt")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "folder" => util::open_folder(&app.state::<AppState>().room.receive_dir()),
+            "quit" => {
+                app.state::<AppState>().quitting.store(true, Ordering::Relaxed);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+
+            let pick: PickFn = Arc::new(|kind| {
+                Box::pin(async move {
+                    match kind {
+                        PickKind::Files => rfd::AsyncFileDialog::new()
+                            .set_title("Choose files to send")
+                            .pick_files()
+                            .await
+                            .map(|v| v.into_iter().map(|f| f.path().to_path_buf()).collect())
+                            .unwrap_or_default(),
+                        PickKind::Folder => rfd::AsyncFileDialog::new()
+                            .set_title("Choose a folder to send")
+                            .pick_folder()
+                            .await
+                            .map(|f| vec![f.path().to_path_buf()])
+                            .unwrap_or_default(),
+                    }
+                })
+            });
+            let choose: ChooseFolderFn = Arc::new(|current| {
+                Box::pin(async move {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Where should received files go?")
+                        .set_directory(current)
+                        .pick_folder()
+                        .await
+                        .map(|f| f.path().to_path_buf())
+                })
+            });
+            let h2 = handle.clone();
+            let on_event = Arc::new(move |e: RoomEvent| match e {
+                RoomEvent::JoinRequest { name } => notify(&h2, "A device wants to join", &format!("{name} is asking to connect."), true),
+                RoomEvent::Item { from, from_name, kind, name } => {
+                    if from != sendit_core::HOST_ID {
+                        let what = if kind == "text" { "a note" } else { "a file" };
+                        notify(&h2, &format!("{from_name} sent {what}"), &name, true);
+                    }
+                }
+                RoomEvent::Rotated => {
+                    let h3 = h2.clone();
+                    let _ = h2.run_on_main_thread(move || {
+                        if let Some(w) = h3.get_webview_window("main") {
+                            let url = h3.state::<AppState>().room.info().host_url;
+                            let _ = w.eval(format!("location.href = {}", serde_json_string(&url)));
+                        }
+                    });
+                }
+            });
+
+            let room = Room::new(RoomOptions {
+                config_dir: app.path().app_data_dir()?,
+                receive_dir: app.path().download_dir()?.join("SendIt"),
+                host_name: gethostname::gethostname().to_string_lossy().into_owned(),
+                hooks: Hooks { pick: Some(pick), choose_folder: Some(choose), on_event: Some(on_event) },
+                port: None,
+            })?;
+            tauri::async_runtime::block_on(room.start())?;
+            app.manage(AppState { room, quitting: AtomicBool::new(false), hinted: AtomicBool::new(false) });
+
+            build_tray(&handle)?;
+            create_window(&handle)?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building SendIt");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(st) = handle.try_state::<AppState>() {
+                let room = st.room.clone();
+                tauri::async_runtime::block_on(room.stop());
+            }
+        }
+    });
+}
+
+/// Quote a string for safe use inside injected JavaScript.
+fn serde_json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
