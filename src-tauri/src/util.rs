@@ -141,6 +141,22 @@ pub fn open_folder(dir: &Path) {
     }
 }
 
+/// Open a web address in the default browser. Callers must pass only addresses they allow.
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 /// Show a file selected in the platform file manager.
 pub fn reveal_file(file: &Path) {
     #[cfg(windows)]

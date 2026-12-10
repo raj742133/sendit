@@ -29,6 +29,9 @@ use tokio_util::io::ReaderStream;
 use crate::util::{self, content_disposition, lan_addresses, safe_rel_path, safe_segment, unique_name};
 use crate::zip::{write_zip, zip_fits, Entry};
 
+mod nearby;
+use nearby::{Offer, Outgoing, Peer};
+
 pub const DEFAULT_PORT: u16 = 47821;
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_ITEMS: usize = 400;
@@ -51,6 +54,8 @@ pub enum PickKind {
 pub enum RoomEvent {
     JoinRequest { name: String },
     Item { from: String, from_name: String, kind: String, name: String },
+    /// A nearby device wants to send files and is waiting for the host to accept.
+    Offer { from_name: String, files: usize, bytes: u64 },
     Rotated,
 }
 
@@ -103,6 +108,10 @@ struct Config {
     receive_dir: Option<PathBuf>,
     #[serde(default)]
     devices: Vec<SavedDevice>,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    nearby: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -166,6 +175,13 @@ struct State_ {
     batch_roots: HashMap<String, String>,
     reserved: HashSet<PathBuf>,
     hits: HashMap<IpAddr, Vec<Instant>>,
+    // nearby devices (LocalSend v2 compatible)
+    device_id: String,
+    nearby: bool,
+    peers: HashMap<String, Peer>,
+    offers: HashMap<String, Offer>,
+    outgoing: HashMap<String, Outgoing>,
+    offer_hits: HashMap<IpAddr, Vec<Instant>>,
 }
 
 struct Inner {
@@ -176,6 +192,8 @@ struct Inner {
     state: Mutex<State_>,
     tx: broadcast::Sender<()>,
     shutdown: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
+    http: reqwest::Client,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Clone)]
@@ -319,6 +337,9 @@ impl Room {
         if cfg.port == 0 {
             cfg.port = DEFAULT_PORT;
         }
+        if cfg.device_id.is_empty() {
+            cfg.device_id = rand_hex(16);
+        }
         let receive_dir = cfg.receive_dir.clone().unwrap_or(o.receive_dir);
 
         let mut devices = HashMap::new();
@@ -345,9 +366,18 @@ impl Room {
                 batch_roots: HashMap::new(),
                 reserved: HashSet::new(),
                 hits: HashMap::new(),
+                device_id: cfg.device_id,
+                nearby: cfg.nearby.unwrap_or(true),
+                peers: HashMap::new(),
+                offers: HashMap::new(),
+                outgoing: HashMap::new(),
+                offer_hits: HashMap::new(),
             }),
             tx,
             shutdown: Mutex::new(None),
+            // LAN peers use self-signed certificates (that is how LocalSend works), so certificates are not checked for them.
+            http: reqwest::Client::builder().danger_accept_invalid_certs(true).connect_timeout(Duration::from_secs(5)).build().map_err(std::io::Error::other)?,
+            tasks: Mutex::new(Vec::new()),
         }));
         room.save();
         Ok(room)
@@ -380,6 +410,8 @@ impl Room {
                     .filter(|d| !d.host && d.approved)
                     .map(|d| SavedDevice { id: d.id.clone(), name: d.name.clone(), secret_hash: d.secret_hash.clone() })
                     .collect(),
+                device_id: st.device_id.clone(),
+                nearby: Some(st.nearby),
             }
         };
         if let Ok(s) = serde_json::to_string_pretty(&cfg) {
@@ -434,10 +466,12 @@ impl Room {
                 .await;
         });
         *self.0.shutdown.lock().unwrap() = Some((stop_tx, handle));
+        self.start_nearby();
         Ok(self.info())
     }
 
     pub async fn stop(&self) {
+        self.stop_nearby();
         let taken = self.0.shutdown.lock().unwrap().take();
         if let Some((tx, handle)) = taken {
             let _ = tx.send(());
@@ -491,7 +525,8 @@ impl Room {
             .iter()
             .map(|x| json!({ "id": x.id, "name": x.name, "host": x.host, "approved": x.approved, "online": x.host || x.sse > 0 }))
             .collect();
-        let items: Vec<Value> = st.items.iter().map(|i| Self::public_item(&st, i)).collect();
+        // Files that came from nearby devices are for the host only.
+        let items: Vec<Value> = st.items.iter().filter(|i| d.host || !i.from.starts_with("peer:")).map(|i| Self::public_item(&st, i)).collect();
         let arriving: Vec<Value> = st
             .arriving
             .iter()
@@ -500,6 +535,7 @@ impl Room {
         let mut snap = json!({ "me": me, "hostName": self.0.host_name, "devices": devices, "items": items, "arriving": arriving });
         if d.host {
             snap["host"] = json!({ "receiveDir": st.receive_dir, "native": self.0.hooks.pick.is_some(), "canChooseFolder": self.0.hooks.choose_folder.is_some() });
+            snap["nearby"] = Self::nearby_snapshot(&st);
         }
         Some(snap)
     }
@@ -602,6 +638,11 @@ async fn handle(State(room): State<Room>, ConnectInfo(addr): ConnectInfo<SocketA
         return static_file("favicon.png", false);
     }
 
+    if let Some(route) = path.strip_prefix("/api/localsend/v2/") {
+        let route = route.trim_end_matches('/').to_string();
+        return room.localsend(addr, req, &route).await;
+    }
+
     let Some(rest) = path.strip_prefix("/r/") else { return not_found() };
     let (tok, route) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -699,7 +740,7 @@ impl Room {
             if !who.host {
                 return err(StatusCode::FORBIDDEN, "host-only");
             }
-            return self.host_api(&method, &parts[1..], &q, req.into_body()).await;
+            return self.host_api(&method, &parts[1..], &q, &headers, req.into_body()).await;
         }
         err(StatusCode::NOT_FOUND, "unknown")
     }
@@ -854,7 +895,20 @@ impl Room {
         if segs.is_empty() {
             segs = vec![safe_segment(&name)];
         }
+        let store = if who.host { Store::Outgoing } else { Store::Received };
+        match self.store_file(base_dir, segs, batch, len, who.id.clone(), None, store, body).await {
+            Ok(item) => {
+                let out = Self::public_item(&self.st(), &item);
+                self.add_item(item);
+                json_resp(StatusCode::CREATED, out)
+            }
+            Err(r) => r,
+        }
+    }
 
+    /// Stream one file to disk under `base_dir` (never overwriting, via a `.sendit-part` temp file) and return its item.
+    #[allow(clippy::too_many_arguments)]
+    async fn store_file(&self, base_dir: PathBuf, mut segs: Vec<String>, batch: String, len: u64, from: String, from_name_hint: Option<String>, store: Store, body: Body) -> Result<Item, Response<Body>> {
         // Decide the final path under the lock so concurrent uploads never collide.
         let target = {
             let mut st = self.st();
@@ -872,11 +926,11 @@ impl Room {
             }
             let mut target = segs.iter().fold(base_dir.clone(), |p, s| p.join(s));
             if !target.starts_with(&base_dir) {
-                return err(StatusCode::BAD_REQUEST, "bad-path");
+                return Err(err(StatusCode::BAD_REQUEST, "bad-path"));
             }
             let parent = target.parent().map(Path::to_path_buf).unwrap_or(base_dir.clone());
             if std::fs::create_dir_all(&parent).is_err() {
-                return err(StatusCode::INTERNAL_SERVER_ERROR, "cannot-create-folder");
+                return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "cannot-create-folder"));
             }
             if target.exists() || st.reserved.contains(&target) {
                 let last = segs.last().cloned().unwrap_or_default();
@@ -893,8 +947,8 @@ impl Room {
         let got = Arc::new(AtomicU64::new(0));
         let from_name = {
             let mut st = self.st();
-            let from_name = st.devices.get(&who.id).map(|d| d.name.clone()).unwrap_or_default();
-            st.arriving.insert(up_id.clone(), Arriving { from: who.id.clone(), from_name: from_name.clone(), name: segs.join("/"), size: len, got: got.clone() });
+            let from_name = from_name_hint.unwrap_or_else(|| st.devices.get(&from).map(|d| d.name.clone()).unwrap_or_default());
+            st.arriving.insert(up_id.clone(), Arriving { from: from.clone(), from_name: from_name.clone(), name: segs.join("/"), size: len, got: got.clone() });
             from_name
         };
 
@@ -928,27 +982,24 @@ impl Room {
         if result.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
             self.notify();
-            return err(StatusCode::BAD_REQUEST, "upload-failed");
+            return Err(err(StatusCode::BAD_REQUEST, "upload-failed"));
         }
 
-        let item = Item {
+        Ok(Item {
             id: rand_b64(9),
             kind: "file",
             name: segs.last().cloned().unwrap_or_default(),
             rel: if segs.len() > 1 { segs.join("/") } else { String::new() },
             size: len,
-            from: who.id.clone(),
+            from,
             from_name,
             at: now_ms(),
             batch,
             downloads: 0,
             text: None,
             path: Some(target),
-            store: if who.host { Store::Outgoing } else { Store::Received },
-        };
-        let out = Self::public_item(&self.st(), &item);
-        self.add_item(item);
-        json_resp(StatusCode::CREATED, out)
+            store,
+        })
     }
 
     fn find(&self, id: &str) -> Option<Item> {
@@ -1074,7 +1125,7 @@ impl Room {
 
     // ---- host-only API ----------------------------------------------------
 
-    async fn host_api(&self, method: &Method, parts: &[&str], q: &HashMap<String, String>, body: Body) -> Response<Body> {
+    async fn host_api(&self, method: &Method, parts: &[&str], q: &HashMap<String, String>, headers: &HeaderMap, body: Body) -> Response<Body> {
         let m = method.as_str();
         match (m, parts) {
             ("GET", ["links"]) => {
@@ -1148,7 +1199,7 @@ impl Room {
                 }
                 None => err(StatusCode::NOT_FOUND, "gone"),
             },
-            _ => err(StatusCode::NOT_FOUND, "unknown"),
+            _ => self.host_nearby(m, parts, q, headers, body).await,
         }
     }
 }

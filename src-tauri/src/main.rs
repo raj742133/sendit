@@ -69,20 +69,17 @@ fn create_window(app: &AppHandle) -> tauri::Result<()> {
                 notify(&handle, "SendIt is still running", "Your link stays active. Quit from the tray icon when you are done.", false);
             }
         }
-        WindowEvent::DragDrop(DragDropEvent::Enter { .. }) => {
-            let _ = w.eval("window.__sendit && window.__sendit.drag(true)");
+        WindowEvent::DragDrop(DragDropEvent::Enter { position, .. }) | WindowEvent::DragDrop(DragDropEvent::Over { position }) => {
+            let _ = w.eval(format!("window.__sendit && window.__sendit.drag(true, {}, {})", position.x, position.y));
         }
         WindowEvent::DragDrop(DragDropEvent::Leave) => {
             let _ = w.eval("window.__sendit && window.__sendit.drag(false)");
         }
-        WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
-            let paths = paths.clone();
-            let room = handle.state::<AppState>().room.clone();
-            let w2 = w.clone();
-            tauri::async_runtime::spawn(async move {
-                let n = room.add_local_paths(paths).await;
-                let _ = w2.eval(format!("window.__sendit && window.__sendit.dropped({n})"));
-            });
+        WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) => {
+            // The page decides where the drop landed: a nearby device's card, or this room's Send sheet.
+            let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+            let _ = w.eval(format!("window.__sendit && window.__sendit.dropPaths({json}, {}, {})", position.x, position.y));
         }
         _ => {}
     });
@@ -92,9 +89,10 @@ fn create_window(app: &AppHandle) -> tauri::Result<()> {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open SendIt", true, None::<&str>)?;
     let folder = MenuItem::with_id(app, "folder", "Open received files", true, None::<&str>)?;
+    let github = MenuItem::with_id(app, "github", "SendIt on GitHub", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &folder, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &folder, &github, &sep, &quit])?;
     TrayIconBuilder::new()
         .icon(app.default_window_icon().expect("bundle icon").clone())
         .tooltip("SendIt")
@@ -103,6 +101,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main(app),
             "folder" => util::open_folder(&app.state::<AppState>().room.receive_dir()),
+            "github" => util::open_url("https://github.com/raj742133/sendit"),
             "quit" => {
                 app.state::<AppState>().quitting.store(true, Ordering::Relaxed);
                 app.exit(0);
@@ -162,6 +161,12 @@ fn main() {
                         notify(&h2, &format!("{from_name} sent {what}"), &name, true);
                     }
                 }
+                RoomEvent::Offer { from_name, files, bytes } => notify(
+                    &h2,
+                    &format!("{from_name} wants to send you files"),
+                    &format!("{files} file{} · {}. Open SendIt to accept.", if files == 1 { "" } else { "s" }, human_bytes(bytes)),
+                    true,
+                ),
                 RoomEvent::Rotated => {
                     let h3 = h2.clone();
                     let _ = h2.run_on_main_thread(move || {
@@ -198,6 +203,17 @@ fn main() {
             }
         }
     });
+}
+
+fn human_bytes(n: u64) -> String {
+    let n = n as f64;
+    if n >= 1_073_741_824.0 {
+        format!("{:.1} GB", n / 1_073_741_824.0)
+    } else if n >= 1_048_576.0 {
+        format!("{:.1} MB", n / 1_048_576.0)
+    } else {
+        format!("{:.0} KB", (n / 1024.0).max(1.0))
+    }
 }
 
 /// Quote a string for safe use inside injected JavaScript.

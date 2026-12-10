@@ -1,0 +1,857 @@
+//! Nearby devices. Speaks the LocalSend v2 protocol (UDP multicast discovery plus
+//! prepare-upload / upload over HTTP), so two SendIt apps find each other on the same
+//! network, and SendIt also shows up in LocalSend apps and the other way round.
+//!
+//! Safety model: nothing arrives without the host pressing Accept; unknown requests are
+//! rate limited; browsers cannot drive these routes (requests carrying an Origin header are
+//! refused); every upload needs a per-file token that only the accepted sender received.
+use super::*;
+
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
+
+pub(super) const LS_PORT: u16 = 53317;
+const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
+const OFFER_WAIT: Duration = Duration::from_secs(60);
+const PEER_TTL: Duration = Duration::from_secs(30);
+const MAX_FILES: usize = 2000;
+const MAX_PEERS: usize = 64;
+const MAX_PENDING_OFFERS: usize = 4;
+
+fn clean(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
+}
+
+fn peer_id(fingerprint: &str) -> String {
+    sha(fingerprint)[..16].to_string()
+}
+
+// ---- state types ----------------------------------------------------------
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(super) struct Peer {
+    pid: String,
+    fingerprint: String,
+    alias: String,
+    model: String,
+    device_type: String,
+    ip: IpAddr,
+    port: u16,
+    https: bool,
+    seen: Instant,
+}
+
+impl Peer {
+    fn base(&self) -> String {
+        format!("{}://{}:{}", if self.https { "https" } else { "http" }, self.ip, self.port)
+    }
+}
+
+struct OfferFile {
+    id: String,
+    segs: Vec<String>,
+    size: u64,
+    token: String,
+    started: bool,
+    done: bool,
+}
+
+pub(super) struct Offer {
+    id: String,
+    from_ip: IpAddr,
+    from_fp: String,
+    alias: String,
+    device_type: String,
+    files: Vec<OfferFile>,
+    accepted: bool,
+    decide: Option<oneshot::Sender<bool>>,
+    created: Instant,
+    expires_ms: u64,
+}
+
+pub(super) struct Outgoing {
+    id: String,
+    peer_pid: String,
+    peer_alias: String,
+    label: String,
+    files: usize,
+    done_files: usize,
+    total: u64,
+    sent: Arc<AtomicU64>,
+    state: &'static str, // waiting | sending | done | declined | busy | pin | failed
+    session: String,
+    tokens: HashMap<String, String>,
+    base: String,
+    at: Instant,
+    finished: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub(super) struct OutFile {
+    id: String,
+    name: String,
+    size: u64,
+    mime: String,
+}
+
+/// Removes a still-undecided offer if the sender gives up while the host is deciding.
+struct OfferGuard {
+    room: Room,
+    id: String,
+    keep: bool,
+}
+impl Drop for OfferGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.room.st().offers.remove(&self.id);
+            self.room.notify();
+        }
+    }
+}
+
+/// A channel receiver as a `Stream`, so a request body can be forwarded to another server.
+struct RxStream(tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>);
+impl futures_util::Stream for RxStream {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn v4_lans() -> Vec<Ipv4Addr> {
+    lan_addresses().iter().filter_map(|l| l.ip.parse().ok()).collect()
+}
+
+// ---- Room: discovery ------------------------------------------------------
+
+impl Room {
+    pub(super) fn nearby_on(&self) -> bool {
+        self.st().nearby
+    }
+
+    /// Our own description, as LocalSend devices expect it.
+    fn my_info(&self) -> Value {
+        let st = self.st();
+        json!({
+            "alias": self.0.host_name, "version": "2.0", "deviceModel": "SendIt", "deviceType": "desktop",
+            "fingerprint": st.device_id, "port": st.port, "protocol": "http", "download": false,
+        })
+    }
+
+    pub(super) fn start_nearby(&self) {
+        let me = self.clone();
+        let h = tokio::spawn(async move { me.discovery().await });
+        self.0.tasks.lock().unwrap().push(h);
+    }
+
+    pub(super) fn stop_nearby(&self) {
+        for h in self.0.tasks.lock().unwrap().drain(..) {
+            h.abort();
+        }
+    }
+
+    fn bind_listener() -> Option<tokio::net::UdpSocket> {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        s.set_reuse_address(true).ok()?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let _ = s.set_reuse_port(true);
+        s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, LS_PORT)).into()).ok()?;
+        s.set_nonblocking(true).ok()?;
+        let _ = s.set_multicast_loop_v4(true);
+        tokio::net::UdpSocket::from_std(s.into()).ok()
+    }
+
+    async fn discovery(self) {
+        // If another app owns the port exclusively we can still announce, and replies arrive over HTTP.
+        let sock = Self::bind_listener();
+        let mut joined: HashSet<Ipv4Addr> = HashSet::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(6));
+        let mut buf = vec![0u8; 8192];
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if let Some(s) = &sock {
+                        for ip in v4_lans() {
+                            if joined.insert(ip) {
+                                let _ = s.join_multicast_v4(GROUP, ip);
+                            }
+                        }
+                    }
+                    if self.nearby_on() {
+                        self.send_announce(true);
+                    }
+                    self.prune();
+                }
+                r = async { match &sock { Some(s) => s.recv_from(&mut buf).await, None => std::future::pending().await } } => {
+                    match r {
+                        Ok((n, src)) => {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&buf[..n]) {
+                                let me = self.clone();
+                                tokio::spawn(async move { me.on_announce(v, src.ip()).await });
+                            }
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Multicast our presence out of every LAN adapter.
+    fn send_announce(&self, announce: bool) {
+        let mut v = self.my_info();
+        v["announce"] = json!(announce);
+        let data = v.to_string();
+        for ip in v4_lans() {
+            let Ok(s) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else { continue };
+            let _ = s.set_multicast_if_v4(&ip);
+            let _ = s.set_multicast_loop_v4(true);
+            let _ = s.set_multicast_ttl_v4(1);
+            if s.bind(&SocketAddr::from((ip, 0)).into()).is_err() {
+                continue;
+            }
+            let _ = SockRef::from(&s).send_to(data.as_bytes(), &SocketAddr::from((GROUP, LS_PORT)).into());
+        }
+    }
+
+    fn parse_peer(&self, v: &Value, ip: IpAddr) -> Option<Peer> {
+        let fingerprint = clean(v["fingerprint"].as_str()?, 128);
+        if fingerprint.is_empty() || fingerprint == self.st().device_id {
+            return None;
+        }
+        let port = v["port"].as_u64().filter(|p| (1..=65535).contains(p)).unwrap_or(LS_PORT as u64) as u16;
+        let alias = clean(v["alias"].as_str().unwrap_or(""), 48);
+        Some(Peer {
+            pid: peer_id(&fingerprint),
+            fingerprint,
+            alias: if alias.is_empty() { "Unknown device".into() } else { alias },
+            model: clean(v["deviceModel"].as_str().unwrap_or(""), 48),
+            device_type: match v["deviceType"].as_str() {
+                Some(t @ ("mobile" | "desktop" | "web" | "headless" | "server")) => t.to_string(),
+                _ => "desktop".into(),
+            },
+            ip,
+            port,
+            https: v["protocol"].as_str() == Some("https"),
+            seen: Instant::now(),
+        })
+    }
+
+    fn upsert_peer(&self, p: Peer) {
+        let changed = {
+            let mut st = self.st();
+            if st.peers.len() >= MAX_PEERS && !st.peers.contains_key(&p.pid) {
+                return;
+            }
+            match st.peers.insert(p.pid.clone(), p.clone()) {
+                Some(old) => old.alias != p.alias || old.ip != p.ip || old.port != p.port,
+                None => true,
+            }
+        };
+        if changed {
+            self.notify();
+        }
+    }
+
+    async fn on_announce(&self, v: Value, ip: IpAddr) {
+        if !self.nearby_on() {
+            return;
+        }
+        let Some(p) = self.parse_peer(&v, ip) else { return };
+        let wants_reply = v["announce"].as_bool() == Some(true);
+        self.upsert_peer(p.clone());
+        if wants_reply {
+            // Preferred reply: tell them about us over HTTP; fall back to a multicast reply.
+            let ok = self
+                .0
+                .http
+                .post(format!("{}/api/localsend/v2/register", p.base()))
+                .timeout(Duration::from_secs(3))
+                .json(&self.my_info())
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if !ok {
+                self.send_announce(false);
+            }
+        }
+    }
+
+    fn prune(&self) {
+        let changed = {
+            let mut st = self.st();
+            let before = st.peers.len() + st.offers.len() + st.outgoing.len();
+            st.peers.retain(|_, p| p.seen.elapsed() < PEER_TTL);
+            st.offers.retain(|_, o| o.created.elapsed() < Duration::from_secs(6 * 3600));
+            st.outgoing.retain(|_, o| o.finished.map(|t| t.elapsed() < Duration::from_secs(8)).unwrap_or(o.at.elapsed() < Duration::from_secs(6 * 3600)));
+            before != st.peers.len() + st.offers.len() + st.outgoing.len()
+        };
+        if changed {
+            self.notify();
+        }
+    }
+
+    pub(super) fn nearby_snapshot(st: &State_) -> Value {
+        let mut peers: Vec<&Peer> = if st.nearby { st.peers.values().filter(|p| p.seen.elapsed() < PEER_TTL).collect() } else { vec![] };
+        peers.sort_by(|a, b| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()));
+        let peers: Vec<Value> = peers
+            .iter()
+            .map(|p| json!({ "id": p.pid, "name": p.alias, "type": p.device_type, "model": p.model, "ip": p.ip.to_string() }))
+            .collect();
+        let mut offers: Vec<&Offer> = st.offers.values().filter(|o| o.decide.is_some()).collect();
+        offers.sort_by_key(|o| o.expires_ms);
+        let offers: Vec<Value> = offers
+            .iter()
+            .map(|o| {
+                json!({
+                    "id": o.id, "from": o.alias, "type": o.device_type, "ip": o.from_ip.to_string(), "count": o.files.len(),
+                    "bytes": o.files.iter().map(|f| f.size).sum::<u64>(),
+                    "names": o.files.iter().take(4).map(|f| f.segs.join("/")).collect::<Vec<_>>(),
+                    "expiresAt": o.expires_ms,
+                })
+            })
+            .collect();
+        let mut sends: Vec<&Outgoing> = st.outgoing.values().collect();
+        sends.sort_by_key(|o| std::cmp::Reverse(o.at));
+        let sends: Vec<Value> = sends
+            .iter()
+            .map(|o| {
+                json!({
+                    "id": o.id, "peer": o.peer_pid, "to": o.peer_alias, "label": o.label, "files": o.files, "doneFiles": o.done_files,
+                    "total": o.total, "sent": o.sent.load(Ordering::Relaxed), "state": o.state,
+                })
+            })
+            .collect();
+        json!({ "on": st.nearby, "peers": peers, "offers": offers, "sends": sends })
+    }
+}
+
+// ---- Room: receiving (LocalSend v2 server side) ----------------------------
+
+impl Room {
+    pub(super) async fn localsend(&self, addr: SocketAddr, req: Request<Body>, route: &str) -> Response<Body> {
+        // Real LocalSend clients are not browsers. A web page must never be able to drive these routes.
+        if req.headers().contains_key(header::ORIGIN) {
+            return err(StatusCode::FORBIDDEN, "forbidden");
+        }
+        if !self.nearby_on() {
+            return err(StatusCode::FORBIDDEN, "nearby-off");
+        }
+        let method = req.method().clone();
+        let q = query_map(req.uri().query());
+        match (method.as_str(), route) {
+            ("GET", "info") => json_resp(StatusCode::OK, self.my_info()),
+            ("POST", "register") => {
+                let Ok(v) = read_json(req.into_body(), 8 * 1024).await else { return err(StatusCode::BAD_REQUEST, "bad-json") };
+                if let Some(p) = self.parse_peer(&v, addr.ip()) {
+                    self.upsert_peer(p);
+                }
+                json_resp(StatusCode::OK, self.my_info())
+            }
+            ("POST", "prepare-upload") => self.prepare_upload(addr.ip(), req.into_body()).await,
+            ("POST", "upload") => self.peer_upload(addr.ip(), &q, req.into_body()).await,
+            ("POST", "cancel") => {
+                let sid = q.get("sessionId").cloned().unwrap_or_default();
+                let removed = {
+                    let mut st = self.st();
+                    match st.offers.get(&sid) {
+                        Some(o) if o.from_ip == addr.ip() => st.offers.remove(&sid).is_some(),
+                        _ => false,
+                    }
+                };
+                if removed {
+                    self.notify();
+                }
+                json_resp(StatusCode::OK, json!({}))
+            }
+            _ => not_found(),
+        }
+    }
+
+    async fn prepare_upload(&self, ip: IpAddr, body: Body) -> Response<Body> {
+        let v = match read_json(body, 2 * 1024 * 1024).await {
+            Ok(v) => v,
+            Err(c) => return err(c, "bad-json"),
+        };
+        let Some(files_in) = v["files"].as_object().filter(|m| !m.is_empty() && m.len() <= MAX_FILES) else {
+            return err(StatusCode::BAD_REQUEST, "bad-files");
+        };
+        let alias = clean(v["info"]["alias"].as_str().unwrap_or("Unknown device"), 48);
+        let alias = if alias.is_empty() { "Unknown device".to_string() } else { alias };
+        let device_type = match v["info"]["deviceType"].as_str() {
+            Some(t @ ("mobile" | "desktop" | "web" | "headless" | "server")) => t.to_string(),
+            _ => "desktop".into(),
+        };
+        let from_fp = clean(v["info"]["fingerprint"].as_str().unwrap_or(""), 128);
+
+        let mut files = Vec::new();
+        for (key, f) in files_in {
+            let id = clean(f["id"].as_str().unwrap_or(key), 64);
+            let segs = safe_rel_path(f["fileName"].as_str().unwrap_or("file"));
+            let Some(size) = f["size"].as_u64() else { return err(StatusCode::BAD_REQUEST, "bad-size") };
+            if id.is_empty() {
+                return err(StatusCode::BAD_REQUEST, "bad-id");
+            }
+            files.push(OfferFile { id, segs: if segs.is_empty() { vec!["file".into()] } else { segs }, size, token: rand_b64(16), started: false, done: false });
+        }
+
+        let sid = rand_b64(12);
+        let (tx, rx) = oneshot::channel::<bool>();
+        {
+            let mut st = self.st();
+            let now = Instant::now();
+            let hits = st.offer_hits.entry(ip).or_default();
+            hits.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+            hits.push(now);
+            if hits.len() > 8 {
+                return err(StatusCode::TOO_MANY_REQUESTS, "slow-down");
+            }
+            if st.offers.values().filter(|o| o.decide.is_some()).count() >= MAX_PENDING_OFFERS {
+                return err(StatusCode::TOO_MANY_REQUESTS, "busy");
+            }
+            st.offers.insert(
+                sid.clone(),
+                Offer { id: sid.clone(), from_ip: ip, from_fp, alias: alias.clone(), device_type, files, accepted: false, decide: Some(tx), created: now, expires_ms: now_ms() + OFFER_WAIT.as_millis() as u64 },
+            );
+        }
+        let (count, bytes) = {
+            let st = self.st();
+            let o = &st.offers[&sid];
+            (o.files.len(), o.files.iter().map(|f| f.size).sum::<u64>())
+        };
+        let mut guard = OfferGuard { room: self.clone(), id: sid.clone(), keep: false };
+        self.notify();
+        self.emit(RoomEvent::Offer { from_name: alias, files: count, bytes });
+
+        match tokio::time::timeout(OFFER_WAIT, rx).await {
+            Ok(Ok(true)) => {
+                guard.keep = true;
+                let st = self.st();
+                let Some(o) = st.offers.get(&sid) else { return err(StatusCode::FORBIDDEN, "rejected") };
+                let tokens: serde_json::Map<String, Value> = o.files.iter().map(|f| (f.id.clone(), json!(f.token))).collect();
+                json_resp(StatusCode::OK, json!({ "sessionId": sid, "files": tokens }))
+            }
+            _ => err(StatusCode::FORBIDDEN, "rejected"),
+        }
+    }
+
+    async fn peer_upload(&self, ip: IpAddr, q: &HashMap<String, String>, body: Body) -> Response<Body> {
+        let (sid, fid, token) = (q.get("sessionId").cloned().unwrap_or_default(), q.get("fileId").cloned().unwrap_or_default(), q.get("token").cloned().unwrap_or_default());
+        if sid.is_empty() || fid.is_empty() || token.is_empty() {
+            return err(StatusCode::BAD_REQUEST, "missing-params");
+        }
+        // Validate and claim the file under the lock.
+        let (segs, size, alias, fp) = {
+            let mut st = self.st();
+            let Some(o) = st.offers.get_mut(&sid) else { return err(StatusCode::FORBIDDEN, "invalid") };
+            if !o.accepted || o.from_ip != ip {
+                return err(StatusCode::FORBIDDEN, "invalid");
+            }
+            let (alias, fp) = (o.alias.clone(), o.from_fp.clone());
+            let Some(f) = o.files.iter_mut().find(|f| f.id == fid) else { return err(StatusCode::FORBIDDEN, "invalid") };
+            if !safe_eq(&f.token, &token) || f.started || f.done {
+                return err(StatusCode::FORBIDDEN, "invalid");
+            }
+            f.started = true;
+            (f.segs.clone(), f.size, alias, fp)
+        };
+
+        let base_dir = self.st().receive_dir.clone();
+        if tokio::fs::create_dir_all(&base_dir).await.is_err() {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "cannot-create-folder");
+        }
+        let batch: String = if segs.len() > 1 {
+            format!("{}{}", &sid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>(), &sha(&segs[0])[..8])
+        } else {
+            rand_b64(8).chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+        };
+        let from = format!("peer:{}", &peer_id(&fp)[..8]);
+        let res = self.store_file(base_dir, segs, batch, size, from, Some(alias), Store::Received, body).await;
+
+        let all_done = {
+            let mut st = self.st();
+            let mut finished = false;
+            if let Some(o) = st.offers.get_mut(&sid) {
+                if let Some(f) = o.files.iter_mut().find(|f| f.id == fid) {
+                    f.started = false;
+                    f.done = res.is_ok();
+                }
+                finished = o.files.iter().all(|f| f.done);
+            }
+            if finished {
+                st.offers.remove(&sid);
+            }
+            finished
+        };
+        let _ = all_done;
+        match res {
+            Ok(item) => {
+                self.add_item(item);
+                self.notify();
+                json_resp(StatusCode::OK, json!({}))
+            }
+            Err(r) => r,
+        }
+    }
+}
+
+// ---- Room: sending ---------------------------------------------------------
+
+fn mime_of(name: &str) -> String {
+    mime_guess::from_path(name).first_or_octet_stream().to_string()
+}
+
+/// Files and folders on disk as (absolute path, name as sent, size). Folder members keep "Folder/sub/file".
+async fn walk_paths(paths: Vec<PathBuf>) -> Vec<(PathBuf, String, u64)> {
+    tokio::task::spawn_blocking(move || {
+        fn walk(abs: &Path, rel: Vec<String>, out: &mut Vec<(PathBuf, String, u64)>, depth: usize) {
+            if out.len() >= MAX_FILES || depth > 24 {
+                return;
+            }
+            let Ok(md) = std::fs::metadata(abs) else { return };
+            if md.is_dir() {
+                let Ok(rd) = std::fs::read_dir(abs) else { return };
+                for e in rd.flatten() {
+                    let mut r = rel.clone();
+                    r.push(e.file_name().to_string_lossy().into_owned());
+                    walk(&e.path(), r, out, depth + 1);
+                }
+            } else if md.is_file() {
+                out.push((abs.to_path_buf(), rel.join("/"), md.len()));
+            }
+        }
+        let mut out = Vec::new();
+        for p in &paths {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !name.is_empty() {
+                walk(p, vec![name], &mut out, 0);
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+impl Room {
+    fn find_peer(&self, pid: &str) -> Option<Peer> {
+        self.st().peers.get(pid).filter(|p| p.seen.elapsed() < PEER_TTL * 2).cloned()
+    }
+
+    fn set_send_state(&self, id: &str, state: &'static str) {
+        if let Some(o) = self.st().outgoing.get_mut(id) {
+            o.state = state;
+            if matches!(state, "done" | "declined" | "busy" | "pin" | "failed") {
+                o.finished = Some(Instant::now());
+            }
+        }
+        self.notify();
+    }
+
+    /// Ask the peer to accept these files. Resolves when the person on the other side decides.
+    async fn begin_send(&self, pid: &str, files: Vec<OutFile>, label: String) -> Result<String, (StatusCode, &'static str)> {
+        let Some(peer) = self.find_peer(pid) else { return Err((StatusCode::NOT_FOUND, "peer-gone")) };
+        if files.is_empty() || files.len() > MAX_FILES {
+            return Err((StatusCode::BAD_REQUEST, "bad-files"));
+        }
+        let send_id = rand_b64(9);
+        let sent = Arc::new(AtomicU64::new(0));
+        {
+            let mut st = self.st();
+            st.outgoing.insert(
+                send_id.clone(),
+                Outgoing {
+                    id: send_id.clone(),
+                    peer_pid: peer.pid.clone(),
+                    peer_alias: peer.alias.clone(),
+                    label,
+                    files: files.len(),
+                    done_files: 0,
+                    total: files.iter().map(|f| f.size).sum(),
+                    sent,
+                    state: "waiting",
+                    session: String::new(),
+                    tokens: HashMap::new(),
+                    base: peer.base(),
+                    at: Instant::now(),
+                    finished: None,
+                },
+            );
+        }
+        self.notify();
+
+        let map: serde_json::Map<String, Value> = files
+            .iter()
+            .map(|f| (f.id.clone(), json!({ "id": f.id, "fileName": f.name, "size": f.size, "fileType": f.mime, "sha256": null, "preview": null })))
+            .collect();
+        let body = json!({ "info": self.my_info(), "files": map });
+        let resp = self.0.http.post(format!("{}/api/localsend/v2/prepare-upload", peer.base())).timeout(Duration::from_secs(90)).json(&body).send().await;
+        let (state, code): (&'static str, (StatusCode, &'static str)) = match resp {
+            Ok(r) => match r.status().as_u16() {
+                200 => {
+                    let v: Value = r.json().await.unwrap_or_default();
+                    let session = v["sessionId"].as_str().unwrap_or("").to_string();
+                    let tokens: HashMap<String, String> = v["files"].as_object().map(|m| m.iter().filter_map(|(k, t)| t.as_str().map(|t| (k.clone(), t.to_string()))).collect()).unwrap_or_default();
+                    if session.is_empty() || tokens.is_empty() {
+                        ("failed", (StatusCode::BAD_GATEWAY, "bad-reply"))
+                    } else {
+                        if let Some(o) = self.st().outgoing.get_mut(&send_id) {
+                            o.session = session;
+                            o.tokens = tokens;
+                            o.state = "sending";
+                        }
+                        self.notify();
+                        return Ok(send_id);
+                    }
+                }
+                204 => ("done", (StatusCode::OK, "nothing-to-send")),
+                403 => ("declined", (StatusCode::FORBIDDEN, "declined")),
+                401 => ("pin", (StatusCode::UNAUTHORIZED, "pin-required")),
+                409 | 429 => ("busy", (StatusCode::CONFLICT, "busy")),
+                _ => ("failed", (StatusCode::BAD_GATEWAY, "failed")),
+            },
+            Err(_) => ("failed", (StatusCode::BAD_GATEWAY, "unreachable")),
+        };
+        self.set_send_state(&send_id, state);
+        Err(code)
+    }
+
+    /// POST one file to the peer. `body` is counted as it goes, which drives the progress bar.
+    async fn post_file(&self, send_id: &str, pid: &str, file_id: &str, size: u64, body: reqwest::Body) -> Result<(), ()> {
+        let (base, session, token) = {
+            let st = self.st();
+            let Some(o) = st.outgoing.get(send_id) else { return Err(()) };
+            if o.peer_pid != pid || o.state != "sending" {
+                return Err(());
+            }
+            let Some(t) = o.tokens.get(file_id) else { return Err(()) };
+            (o.base.clone(), o.session.clone(), t.clone())
+        };
+        let qs = form_urlencoded::Serializer::new(String::new()).append_pair("sessionId", &session).append_pair("fileId", file_id).append_pair("token", &token).finish();
+        let r = self
+            .0
+            .http
+            .post(format!("{base}/api/localsend/v2/upload?{qs}"))
+            .header(header::CONTENT_LENGTH, size)
+            .body(body)
+            .send()
+            .await;
+        let ok = r.map(|r| r.status().is_success()).unwrap_or(false);
+        if !ok {
+            self.set_send_state(send_id, "failed");
+            return Err(());
+        }
+        let finished = {
+            let mut st = self.st();
+            match st.outgoing.get_mut(send_id) {
+                Some(o) => {
+                    o.done_files += 1;
+                    o.done_files >= o.files
+                }
+                None => false,
+            }
+        };
+        if finished {
+            self.set_send_state(send_id, "done");
+        } else {
+            self.notify();
+        }
+        Ok(())
+    }
+
+    fn counter(&self, send_id: &str) -> Arc<AtomicU64> {
+        self.st().outgoing.get(send_id).map(|o| o.sent.clone()).unwrap_or_default()
+    }
+
+    /// Send files and folders that are already on this PC (native picker or drop from Explorer / Finder).
+    pub(super) async fn send_paths(&self, pid: &str, paths: Vec<PathBuf>) -> Result<usize, (StatusCode, &'static str)> {
+        if self.find_peer(pid).is_none() {
+            return Err((StatusCode::NOT_FOUND, "peer-gone"));
+        }
+        let found = walk_paths(paths).await;
+        if found.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "nothing-to-send"));
+        }
+        let files: Vec<OutFile> = found.iter().enumerate().map(|(i, (_, n, s))| OutFile { id: format!("f{i}"), name: n.clone(), size: *s, mime: mime_of(n) }).collect();
+        let label = if found.len() == 1 { found[0].1.clone() } else { format!("{} files", found.len()) };
+        let n = found.len();
+        let (me, pid) = (self.clone(), pid.to_string());
+        tokio::spawn(async move {
+            let Ok(send_id) = me.begin_send(&pid, files, label).await else { return };
+            let sent = me.counter(&send_id);
+            for (i, (path, _, size)) in found.into_iter().enumerate() {
+                let Ok(file) = tokio::fs::File::open(&path).await else {
+                    me.set_send_state(&send_id, "failed");
+                    return;
+                };
+                let (c, m) = (sent.clone(), me.clone());
+                let mut last = Instant::now();
+                let stream = ReaderStream::with_capacity(file, 256 * 1024).map(move |r| {
+                    if let Ok(b) = &r {
+                        c.fetch_add(b.len() as u64, Ordering::Relaxed);
+                        if last.elapsed() > Duration::from_millis(300) {
+                            last = Instant::now();
+                            m.notify();
+                        }
+                    }
+                    r
+                });
+                if me.post_file(&send_id, &pid, &format!("f{i}"), size, reqwest::Body::wrap_stream(stream)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(n)
+    }
+
+    /// Forward a browser upload (from this PC's own window) to the peer.
+    async fn relay_file(&self, pid: &str, send_id: &str, file_id: &str, headers: &HeaderMap, body: Body) -> Response<Body> {
+        let Some(size) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else {
+            return err(StatusCode::LENGTH_REQUIRED, "length-required");
+        };
+        let sent = self.counter(send_id);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+        let me = self.clone();
+        let pump = tokio::spawn(async move {
+            let mut stream = body.into_data_stream();
+            let mut last = Instant::now();
+            while let Some(chunk) = stream.next().await {
+                let item = chunk.map_err(std::io::Error::other);
+                if let Ok(b) = &item {
+                    sent.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    if last.elapsed() > Duration::from_millis(300) {
+                        last = Instant::now();
+                        me.notify();
+                    }
+                }
+                if tx.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let r = self.post_file(send_id, pid, file_id, size, reqwest::Body::wrap_stream(RxStream(rx))).await;
+        pump.abort();
+        match r {
+            Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
+            Err(()) => err(StatusCode::BAD_GATEWAY, "send-failed"),
+        }
+    }
+}
+
+// ---- Room: host-only routes ------------------------------------------------
+
+const OPEN_OK: &[&str] = &["https://github.com/raj742133", "https://github.com/raj742133/sendit"];
+
+impl Room {
+    pub(super) async fn host_nearby(&self, m: &str, parts: &[&str], _q: &HashMap<String, String>, headers: &HeaderMap, body: Body) -> Response<Body> {
+        match (m, parts) {
+            ("POST", ["nearby"]) => {
+                let v = read_json(body, 1024).await.unwrap_or_default();
+                let on = v["on"].as_bool().unwrap_or(true);
+                {
+                    let mut st = self.st();
+                    st.nearby = on;
+                    if !on {
+                        st.peers.clear();
+                    }
+                }
+                self.save();
+                self.notify();
+                if on {
+                    let me = self.clone();
+                    tokio::task::spawn_blocking(move || me.send_announce(true));
+                }
+                json_resp(StatusCode::OK, json!({ "on": on }))
+            }
+            ("POST", ["offers", id, action]) if wellformed_id(id) && matches!(*action, "accept" | "decline") => {
+                let tx = {
+                    let mut st = self.st();
+                    match st.offers.get_mut(*id) {
+                        Some(o) => {
+                            o.accepted = *action == "accept";
+                            o.decide.take()
+                        }
+                        None => None,
+                    }
+                };
+                match tx {
+                    Some(tx) => {
+                        let _ = tx.send(*action == "accept");
+                        if *action == "decline" {
+                            self.st().offers.remove(*id);
+                        }
+                        self.notify();
+                        json_resp(StatusCode::OK, json!({ "ok": true }))
+                    }
+                    None => err(StatusCode::NOT_FOUND, "gone"),
+                }
+            }
+            ("POST", ["peers", pid, "offer"]) if wellformed_id(pid) => {
+                let v = match read_json(body, 1024 * 1024).await {
+                    Ok(v) => v,
+                    Err(c) => return err(c, "bad-json"),
+                };
+                let files: Vec<OutFile> = v["files"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|f| {
+                                let name = clean(f["name"].as_str()?, 400);
+                                Some(OutFile { id: clean(f["id"].as_str()?, 40), mime: f["type"].as_str().filter(|t| !t.is_empty()).map(|t| clean(t, 100)).unwrap_or_else(|| mime_of(&name)), name, size: f["size"].as_u64()? })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if files.iter().any(|f| !wellformed_id(&f.id) || f.name.is_empty()) {
+                    return err(StatusCode::BAD_REQUEST, "bad-files");
+                }
+                let label = clean(v["label"].as_str().unwrap_or(""), 80);
+                let label = if label.is_empty() { format!("{} files", files.len()) } else { label };
+                match self.begin_send(pid, files, label).await {
+                    Ok(id) => json_resp(StatusCode::OK, json!({ "sendId": id })),
+                    Err((code, e)) => err(code, e),
+                }
+            }
+            ("PUT", ["peers", pid, "upload", send_id, file_id]) if wellformed_id(pid) && wellformed_id(send_id) && wellformed_id(file_id) => self.relay_file(pid, send_id, file_id, headers, body).await,
+            ("POST", ["peers", pid, "pick"]) if wellformed_id(pid) => {
+                let Some(f) = self.0.hooks.pick.clone() else { return err(StatusCode::NOT_IMPLEMENTED, "unsupported") };
+                let v = read_json(body, 1024).await.unwrap_or_default();
+                let kind = if v["kind"] == "folder" { PickKind::Folder } else { PickKind::Files };
+                let paths = f(kind).await;
+                if paths.is_empty() {
+                    return json_resp(StatusCode::OK, json!({ "count": 0 }));
+                }
+                match self.send_paths(pid, paths).await {
+                    Ok(n) => json_resp(StatusCode::OK, json!({ "count": n })),
+                    Err((code, e)) => err(code, e),
+                }
+            }
+            ("POST", ["peers", pid, "send-paths"]) if wellformed_id(pid) => {
+                let v = read_json(body, 256 * 1024).await.unwrap_or_default();
+                let paths: Vec<PathBuf> = v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().map(PathBuf::from)).take(200).collect()).unwrap_or_default();
+                match self.send_paths(pid, paths).await {
+                    Ok(n) => json_resp(StatusCode::OK, json!({ "count": n })),
+                    Err((code, e)) => err(code, e),
+                }
+            }
+            ("POST", ["add-paths"]) => {
+                let v = read_json(body, 256 * 1024).await.unwrap_or_default();
+                let paths: Vec<PathBuf> = v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().map(PathBuf::from)).take(200).collect()).unwrap_or_default();
+                let n = if paths.is_empty() { 0 } else { self.add_local_paths(paths).await };
+                json_resp(StatusCode::OK, json!({ "added": n }))
+            }
+            ("POST", ["open-url"]) => {
+                let v = read_json(body, 1024).await.unwrap_or_default();
+                match v["url"].as_str() {
+                    Some(u) if OPEN_OK.contains(&u) => {
+                        util::open_url(u);
+                        json_resp(StatusCode::OK, json!({ "ok": true }))
+                    }
+                    _ => err(StatusCode::BAD_REQUEST, "not-allowed"),
+                }
+            }
+            _ => err(StatusCode::NOT_FOUND, "unknown"),
+        }
+    }
+}

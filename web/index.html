@@ -8,6 +8,7 @@
 <title>SendIt</title>
 <link rel="icon" href="/favicon.png" type="image/png">
 <link rel="stylesheet" href="/s/style.css">
+<script src="/s/theme.js"></script>
 </head>
 <body>
 <!--
@@ -15,7 +16,7 @@ THESIS: SendIt is a two-copy consignment note: you write on the top sheet, the c
 OWN-WORLD: cold desk-grey ground; paper sheet and a full-strength canary second sheet; one ultramarine ink for all type, rules and the link block; vermilion only for things that need the person; condensed grotesque labels, typewriter data; rubber-stamp states.
 STORY: the visitor sees where to drop, gets the link to the other laptop in one click, and watches arrivals stamp onto the yellow copy.
 FIRST VIEWPORT: ink link block full width under a slim masthead; below it, a paper SEND sheet with a crop-marked drop box at left, a canary ARRIVALS sheet at right.
-FORM: tabbed two-copy form, direction 5 of my ordered list, seed 2edd8720. Themes: waybill, carbon, gate, plain share one token set (style.css).
+FORM: tabbed two-copy form. Two themes (waybill, plain), each in light and dark, share one token set (style.css).
 FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance.
 -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -30,6 +31,13 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4.5" y="5" width="15" height="10.5" rx="1.5"/><path d="M2.5 19h19"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18.5h2"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.5 5.6 3.5 9s-1 6.4-3.5 9c-2.5-2.6-3.5-5.6-3.5-9S9.5 5.6 12 3z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+    <symbol id="i-auto" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8 20.5h8M12 16.5v4"/><path d="M12 7.5a3 3 0 0 0 0 6z"/></symbol>
     <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 5h14v10l-4 4H5zM15 19v-4h4M8.5 9.5h7M8.5 13h4"/></symbol>
   </defs>
 </svg>
@@ -37,7 +45,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 <div id="conn" class="conn" role="status" hidden>Lost the connection to the other laptop. Trying again…</div>
 
 <main id="join" class="join" hidden>
-  <div class="themes" role="radiogroup" aria-label="Theme"></div>
+  <div class="appearance"></div>
   <section class="sheet sheet--paper joinsheet" aria-labelledby="join-title">
     <div class="brand brand--solo"><img src="/favicon.png" alt="" width="36" height="36"><span>SendIt</span></div>
     <div id="join-ask">
@@ -62,13 +70,14 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
       <button id="dead-retry" class="btn btn--primary" type="button">Try again</button>
     </div>
   </section>
+  <footer class="foot"><a class="foot__a" href="https://github.com/raj742133" target="_blank" rel="noopener noreferrer" data-ext><svg class="ic"><use href="#i-github"/></svg><span>Made by <b>raj742133</b></span></a><span class="foot__sep" aria-hidden="true">/</span><a class="foot__a" href="https://github.com/raj742133/sendit" target="_blank" rel="noopener noreferrer" data-ext>Open source on GitHub</a></footer>
 </main>
 
 <div id="app" class="wrap" hidden>
   <header class="top">
     <div class="brand"><img src="/favicon.png" alt="" width="32" height="32"><span>SendIt</span></div>
     <div class="top__right">
-      <div class="themes" role="radiogroup" aria-label="Theme"></div>
+      <div class="appearance"></div>
       <ul id="devices" class="devices" aria-label="Devices in this room"></ul>
     </div>
   </header>
@@ -100,6 +109,25 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   </section>
 
   <section id="requests" class="requests" aria-live="polite"></section>
+  <section id="offers" class="requests offers" aria-live="assertive"></section>
+
+  <section id="nearby" class="nearby" aria-labelledby="nb-h" hidden>
+    <div class="nearby__head">
+      <div class="nearby__title"><h2 id="nb-h" class="label">Nearby devices</h2><span id="nb-count" class="count" hidden></span></div>
+      <label class="switch" title="When on, other SendIt and LocalSend apps on this network can see this device and offer you files. You still accept every transfer.">
+        <input id="nb-toggle" type="checkbox" role="switch" checked>
+        <span class="switch__track" aria-hidden="true"><i class="switch__knob"></i></span>
+        <span class="switch__label">Visible to nearby devices</span>
+      </label>
+    </div>
+    <div id="nb-radar" class="radar">
+      <div class="radar__rings" aria-hidden="true"><i></i><i></i><i></i><span class="radar__dot"></span></div>
+      <p class="radar__txt"><b>Looking for devices on this network…</b><span>Open SendIt or LocalSend on another device on the same Wi-Fi and it shows up here.</span></p>
+    </div>
+    <ul id="nb-list" class="peers"></ul>
+    <input id="peer-file-input" type="file" multiple hidden>
+    <input id="peer-folder-input" type="file" webkitdirectory hidden>
+  </section>
 
   <div class="tabs" role="tablist" aria-label="Sheets">
     <button class="tab" role="tab" id="tab-send" aria-selected="true" aria-controls="sheet-send" data-tab="send">Send</button>
@@ -155,6 +183,8 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
       </div>
     </section>
   </div>
+
+  <footer class="foot"><a class="foot__a" href="https://github.com/raj742133" target="_blank" rel="noopener noreferrer" data-ext><svg class="ic"><use href="#i-github"/></svg><span>Made by <b>raj742133</b></span></a><span class="foot__sep" aria-hidden="true">/</span><a class="foot__a" href="https://github.com/raj742133/sendit" target="_blank" rel="noopener noreferrer" data-ext>Open source on GitHub</a></footer>
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>

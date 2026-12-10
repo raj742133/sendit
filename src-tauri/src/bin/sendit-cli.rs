@@ -22,6 +22,8 @@ async fn main() {
         on_event: Some(std::sync::Arc::new(|e| match e {
             sendit_core::RoomEvent::JoinRequest { name } => println!("\n  ! {name} wants to join. Approve it in the SendIt page."),
             sendit_core::RoomEvent::Item { from_name, name, .. } => println!("  < {from_name}: {name}"),
+            sendit_core::RoomEvent::Offer { from_name, files, .. } => println!("
+  ! {from_name} wants to send {files} file(s). Accept it in the SendIt page."),
             sendit_core::RoomEvent::Rotated => println!("  Link changed."),
         })),
         ..Default::default()

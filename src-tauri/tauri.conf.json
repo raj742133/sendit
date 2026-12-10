@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SendIt",
   "mainBinaryName": "SendIt",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "app.sendit.desktop",
   "build": { "frontendDist": "../stub" },
   "app": {
@@ -16,6 +16,7 @@
     "publisher": "SendIt",
     "shortDescription": "Send files between your laptops over the same Wi-Fi.",
     "copyright": "SendIt",
+    "macOS": { "minimumSystemVersion": "10.15" },
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper" },
       "nsis": {

@@ -1,0 +1,138 @@
+// End-to-end check of nearby devices (LocalSend v2 protocol): two SendIt servers on this machine find each
+// other over UDP multicast, one sends files to the other, and the receiver's accept/decline and the
+// protocol's safety rules hold. Needs a network adapter with an IPv4 address (Wi-Fi or Ethernet).
+// Usage: node scripts/e2e-nearby.mjs [path-to-sendit-cli.exe]
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+
+const bin = process.argv[2] || process.env.SENDIT_CLI || path.join(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'debug', 'sendit-cli.exe');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sendit-nearby-'));
+let pass = 0;
+const ok = (n) => { pass++; console.log('  ok  ' + n); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function start(name, port) {
+  const child = spawn(bin, ['--config-dir', path.join(tmp, name, 'cfg'), '--dir', path.join(tmp, name, 'recv'), '--port', String(port), '--no-open', '--json'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const info = await new Promise((resolve, reject) => {
+    let buf = '';
+    child.stdout.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) resolve(JSON.parse(buf.slice(0, i))); });
+    child.on('exit', (c) => reject(new Error(`${name} exited ${c}`)));
+  });
+  const origin = `http://127.0.0.1:${info.port}`;
+  const root = new URL(info.hostUrl).pathname;
+  const hk = new URL(info.hostUrl).searchParams.get('hk');
+  const api = (p) => `${origin}${root}api/${p}`;
+  const r = await fetch(api('join'), { method: 'POST', headers: { 'x-sendit': '1', 'content-type': 'application/json' }, body: JSON.stringify({ hk, name: 'host' }) });
+  const cookie = (r.headers.get('set-cookie') || '').split(';')[0];
+  const H = (extra = {}) => ({ 'x-sendit': '1', 'content-type': 'application/json', cookie, ...extra });
+  const snap = async () => {
+    const ac = new AbortController();
+    const res = await fetch(api('events'), { headers: { cookie }, signal: ac.signal });
+    const reader = res.body.getReader();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += new TextDecoder().decode(value);
+      const m = buf.match(/data: (.*)\n/);
+      if (m) { ac.abort(); return JSON.parse(m[1]); }
+    }
+  };
+  return { name, child, port: info.port, origin, api, H, snap, recv: path.join(tmp, name, 'recv') };
+}
+async function until(fn, what, ms = 25000) {
+  const t = Date.now();
+  for (;;) { const v = await fn(); if (v) return v; if (Date.now() - t > ms) throw new Error('timed out: ' + what); await sleep(300); }
+}
+
+const A = await start('a', 47961);
+const B = await start('b', 47962);
+try {
+  // discovery
+  const peerOfA = await until(async () => (await A.snap()).nearby.peers.find((p) => true), 'A discovers B');
+  ok('A discovers B over multicast');
+  const peerOfB = await until(async () => (await B.snap()).nearby.peers[0], 'B discovers A');
+  ok('B discovers A');
+  assert.ok(/^[0-9a-f]{16}$/.test(peerOfA.id) && peerOfA.ip); ok('peers carry an opaque id and an address');
+
+  // A sends one file to B; B accepts
+  const offer = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: JSON.stringify({ label: 'hello.txt', files: [{ id: 'f1', name: 'hello.txt', size: 5 }] }) });
+  const pending = await until(async () => (await B.snap()).nearby.offers[0], 'offer reaches B');
+  assert.equal(pending.count, 1); assert.deepEqual(pending.names, ['hello.txt']); ok('B sees a pending offer with the file name');
+  assert.equal((await A.snap()).nearby.sends[0].state, 'waiting'); ok('A shows "waiting" until B decides');
+  let r = await fetch(B.api(`host/offers/${pending.id}/accept`), { method: 'POST', headers: B.H() });
+  assert.equal(r.status, 200);
+  const sent = await (await offer).json();
+  assert.ok(sent.sendId); ok('B accepts, A gets a send id');
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/upload/${sent.sendId}/f1`), { method: 'PUT', headers: { 'x-sendit': '1', cookie: A.H().cookie, 'content-length': '5' }, body: 'hello' });
+  assert.equal(r.status, 200);
+  assert.equal(fs.readFileSync(path.join(B.recv, 'hello.txt'), 'utf8'), 'hello'); ok('file lands in B\'s received folder');
+  const sb = await B.snap();
+  assert.ok(sb.items.some((i) => i.name === 'hello.txt' && i.fromName)); ok('it shows up in B\'s Arrivals');
+  assert.equal((await A.snap()).nearby.sends[0].state, 'done'); ok('A marks the send as done');
+
+  // decline
+  const o2 = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: JSON.stringify({ files: [{ id: 'f1', name: 'no.txt', size: 1 }] }) });
+  const p2 = await until(async () => (await B.snap()).nearby.offers[0], 'second offer');
+  await fetch(B.api(`host/offers/${p2.id}/decline`), { method: 'POST', headers: B.H() });
+  const d = await o2;
+  assert.equal(d.status, 403); assert.equal((await d.json()).error, 'declined'); ok('declined offers are refused');
+  assert.ok(!fs.existsSync(path.join(B.recv, 'no.txt'))); ok('nothing is written after a decline');
+
+  // folder + native-protocol client (what a LocalSend app does), raw
+  const base = `${B.origin}/api/localsend/v2`;
+  const info = { alias: 'LocalSend phone', version: '2.0', deviceModel: 'Pixel', deviceType: 'mobile', fingerprint: 'testfp-1234', port: 53317, protocol: 'http', download: false };
+  const prep = fetch(`${base}/prepare-upload`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ info, files: { a1: { id: 'a1', fileName: 'Trip/day1/a.txt', size: 3, fileType: 'text/plain' }, a2: { id: 'a2', fileName: '../../evil.txt', size: 2, fileType: 'text/plain' } } }) });
+  const p3 = await until(async () => (await B.snap()).nearby.offers[0], 'raw offer');
+  assert.equal(p3.from, 'LocalSend phone'); assert.equal(p3.count, 2); ok('a LocalSend-style client\'s offer is shown to the host');
+  const upEarly = await fetch(`${base}/upload?sessionId=${p3.id}&fileId=a1&token=x`, { method: 'POST', body: 'abc' });
+  assert.equal(upEarly.status, 403); ok('uploads are refused before the host accepts');
+  await fetch(B.api(`host/offers/${p3.id}/accept`), { method: 'POST', headers: B.H() });
+  const grant = await (await prep).json();
+  assert.ok(grant.sessionId && grant.files.a1 && grant.files.a2); ok('accepted offer returns session id and per-file tokens');
+  r = await fetch(`${base}/upload?sessionId=${grant.sessionId}&fileId=a1&token=wrong`, { method: 'POST', body: 'abc' });
+  assert.equal(r.status, 403); ok('wrong token is refused');
+  r = await fetch(`${base}/upload?sessionId=${grant.sessionId}&fileId=a1&token=${grant.files.a1}`, { method: 'POST', body: 'abc' });
+  assert.equal(r.status, 200);
+  assert.equal(fs.readFileSync(path.join(B.recv, 'Trip', 'day1', 'a.txt'), 'utf8'), 'abc'); ok('folder structure from fileName is recreated');
+  r = await fetch(`${base}/upload?sessionId=${grant.sessionId}&fileId=a1&token=${grant.files.a1}`, { method: 'POST', body: 'abc' });
+  assert.equal(r.status, 403); ok('a token works once');
+  r = await fetch(`${base}/upload?sessionId=${grant.sessionId}&fileId=a2&token=${grant.files.a2}`, { method: 'POST', body: 'zz' });
+  assert.equal(r.status, 200);
+  assert.ok(fs.existsSync(path.join(B.recv, 'evil.txt')) && !fs.existsSync(path.join(tmp, 'b', 'evil.txt')) && !fs.existsSync(path.join(tmp, 'evil.txt'))); ok('path traversal in fileName stays inside the received folder');
+  r = await fetch(`${base}/upload?sessionId=${grant.sessionId}&fileId=a2&token=${grant.files.a2}`, { method: 'POST', body: 'zz' });
+  assert.equal(r.status, 403); ok('a finished session is closed');
+
+  // browser-origin requests and info
+  r = await fetch(`${base}/prepare-upload`, { method: 'POST', headers: { 'content-type': 'text/plain', origin: 'http://evil.example.com' }, body: JSON.stringify({ info, files: { z: { id: 'z', fileName: 'x', size: 1 } } }) });
+  assert.equal(r.status, 403); ok('requests with an Origin header (web pages) are refused');
+  r = await fetch(`${base}/info`);
+  const me = await r.json();
+  assert.ok(me.alias && me.fingerprint && me.version === '2.0'); ok('GET info answers like a LocalSend device');
+
+  // guests do not see files from nearby devices
+  const jr = await fetch(B.api('join'), { method: 'POST', headers: { 'x-sendit': '1', 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Guest' }) });
+  const gc = (jr.headers.get('set-cookie') || '').split(';')[0];
+  const gid = gc.split('=')[1].split('.')[0];
+  await fetch(B.api(`host/devices/${gid}/approve`), { method: 'POST', headers: B.H() });
+  const ac = new AbortController();
+  const ge = await fetch(B.api('events'), { headers: { cookie: gc }, signal: ac.signal });
+  const gs = JSON.parse(new TextDecoder().decode((await ge.body.getReader().read()).value).match(/data: (.*)\n/)[1]); ac.abort();
+  assert.ok(gs.items.every((i) => !String(i.from).startsWith('peer:')) && !('nearby' in gs)); ok('guests never see nearby files or the nearby panel');
+
+  // switching off
+  await fetch(B.api('host/nearby'), { method: 'POST', headers: B.H(), body: JSON.stringify({ on: false }) });
+  r = await fetch(`${base}/info`);
+  assert.equal(r.status, 403); ok('"Visible to nearby devices" off: B stops answering');
+  console.log(`\n${pass} checks passed`);
+} catch (e) {
+  console.error('\nFAILED:', e.message);
+  process.exitCode = 1;
+} finally {
+  A.child.kill(); B.child.kill();
+  await sleep(300);
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+}

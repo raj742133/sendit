@@ -191,6 +191,8 @@ function setState(s) {
   renderBands(s, prev);
   renderDevices(s);
   renderRequests(s);
+  renderOffers(s);
+  renderNearby(s);
   renderLists(s);
   renderFolder(s);
   updateTitle();
@@ -203,7 +205,7 @@ function renderBands(s, prev) {
   $('folderline').hidden = !host;
   $('empty-host').hidden = !host;
   $('empty-guest').hidden = host;
-  if (host && !prev) { loadLinks().then(() => { if (document.documentElement.dataset.theme === 'gate' && $('qrpanel').hidden) $('lb-qr').click(); }); }
+  if (host && !prev) loadLinks();
   if (!host) {
     $('gb-host').textContent = s.hostName;
     $('gb-me').textContent = `as ${s.me.name}`;
@@ -660,14 +662,17 @@ const drop = $('drop');
 let dragDepth = 0;
 const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
 window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; drop.classList.add('is-over'); showTab('send'); });
-window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
-window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) drop.classList.remove('is-over'); });
+window.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); hoverPeer(peerCardAt(e.clientX, e.clientY)); } });
+window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) { drop.classList.remove('is-over'); hoverPeer(null); } });
 window.addEventListener('drop', (e) => {
   if (!hasFiles(e)) return;
   e.preventDefault();
   dragDepth = 0;
   drop.classList.remove('is-over');
+  hoverPeer(null);
   if (!state || state.me.status !== 'approved') return;
+  const card = peerCardAt(e.clientX, e.clientY);
+  if (card && state.me.host) { dropOnPeer(card.dataset.id, e.dataTransfer); return; }
   handleDrop(e.dataTransfer);
 });
 
@@ -721,50 +726,270 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
 
 boot();
 
+// ---- nearby devices (LocalSend-compatible) ----------------------------------
+
+const peerEls = new Map(); // id -> <li>
+const offerEls = new Map();
+let peers = [];
+
+const peerIcon = (t) => (t === 'mobile' ? 'phone' : t === 'web' ? 'globe' : 'laptop');
+const bytesLabel = (n) => fmtSize(n);
+
+function peerCardAt(x, y) {
+  const el = document.elementFromPoint(x, y);
+  return el && el.closest ? el.closest('.peer') : null;
+}
+let hovered = null;
+function hoverPeer(card) {
+  if (hovered === card) return;
+  if (hovered) hovered.classList.remove('is-target');
+  hovered = card;
+  if (card) card.classList.add('is-target');
+  drop.classList.toggle('is-dim', !!card);
+}
+
+function sendStatus(send) {
+  const pct = send.total ? Math.min(100, Math.round((send.sent / send.total) * 100)) : 0;
+  switch (send.state) {
+    case 'waiting': return { cls: 'wait', text: `Waiting for them to accept ${send.label}…`, p: null };
+    case 'sending': return { cls: 'go', text: `Sending ${send.label}  ${pct}%`, p: send.total ? send.sent / send.total : 0 };
+    case 'done': return { cls: 'ok', text: `Sent ${send.label}`, p: 1 };
+    case 'declined': return { cls: 'bad', text: 'They declined.', p: null };
+    case 'busy': return { cls: 'bad', text: 'They are busy. Try again in a moment.', p: null };
+    case 'pin': return { cls: 'bad', text: 'This device needs a PIN, which SendIt does not support yet.', p: null };
+    default: return { cls: 'bad', text: 'Could not send. Is the device still there?', p: null };
+  }
+}
+
+function buildPeer(p) {
+  const li = h('li', { class: 'peer peer--in', 'data-id': p.id },
+    h('div', { class: 'peer__top' },
+      h('span', { class: 'peer__icon' }, icon(peerIcon(p.type))),
+      h('div', { class: 'peer__txt' }, h('b', { class: 'peer__name' }), h('span', { class: 'peer__sub typed' }))),
+    h('div', { class: 'peer__btns' },
+      h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-act': 'files' }, icon('up'), 'Send files'),
+      h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'folder' }, icon('folder'), 'Folder')),
+    h('div', { class: 'peer__status', hidden: true },
+      h('span', { class: 'peer__spin', 'aria-hidden': 'true' }),
+      h('span', { class: 'peer__check', 'aria-hidden': 'true' }, icon('check')),
+      h('span', { class: 'peer__msg' }),
+      h('div', { class: 'bar' }, h('i'))));
+  li.addEventListener('animationend', (e) => { if (e.animationName === 'peerIn') li.classList.remove('peer--in'); });
+  li.querySelector('[data-act=files]').addEventListener('click', () => pickForPeer(li.dataset.id, 'files'));
+  li.querySelector('[data-act=folder]').addEventListener('click', () => pickForPeer(li.dataset.id, 'folder'));
+  return li;
+}
+
+function updatePeer(li, p, send) {
+  li.querySelector('.peer__name').textContent = p.name;
+  li.querySelector('.peer__sub').textContent = p.ip;
+  li.title = `${p.name}${p.model ? ` (${p.model})` : ''} · ${p.ip}`;
+  const box = li.querySelector('.peer__status');
+  const busy = send && (send.state === 'waiting' || send.state === 'sending');
+  li.querySelectorAll('.peer__btns .btn').forEach((b) => { b.disabled = !!busy; });
+  box.hidden = !send;
+  if (send) {
+    const st = sendStatus(send);
+    const was = box.dataset.state;
+    box.dataset.state = st.cls;
+    li.querySelector('.peer__msg').textContent = st.text;
+    const bar = box.querySelector('.bar i');
+    bar.style.setProperty('--p', st.p == null ? 0 : st.p);
+    box.classList.toggle('is-indet', st.p == null && st.cls === 'wait');
+    if (was !== st.cls && st.cls === 'bad') { li.classList.remove('is-shake'); void li.offsetWidth; li.classList.add('is-shake'); }
+  }
+}
+
+function renderNearby(s) {
+  const host = s.me.host;
+  const sec = $('nearby');
+  sec.hidden = !host || !s.nearby;
+  if (sec.hidden) return;
+  const nb = s.nearby;
+  $('nb-toggle').checked = nb.on;
+  peers = nb.peers;
+  const latest = new Map();
+  for (const sd of nb.sends) if (!latest.has(sd.peer)) latest.set(sd.peer, sd);
+
+  const seen = new Set();
+  for (const p of peers) {
+    seen.add(p.id);
+    let li = peerEls.get(p.id);
+    if (!li) { li = buildPeer(p); peerEls.set(p.id, li); $('nb-list').append(li); }
+    updatePeer(li, p, latest.get(p.id));
+  }
+  for (const [id, li] of peerEls) {
+    if (seen.has(id)) continue;
+    peerEls.delete(id);
+    li.classList.add('peer--out');
+    setTimeout(() => li.remove(), 220);
+  }
+  $('nb-list').hidden = !peers.length;
+  const radar = $('nb-radar');
+  radar.hidden = !!peers.length || !nb.on;
+  radar.classList.toggle('is-off', !nb.on);
+  $('nb-count').hidden = !peers.length;
+  $('nb-count').textContent = String(peers.length).padStart(2, '0');
+  sec.classList.toggle('is-off', !nb.on);
+  if (!nb.on) {
+    radar.hidden = false;
+    radar.querySelector('b').textContent = 'You are hidden from nearby devices.';
+    radar.querySelector('.radar__txt span').textContent = 'Switch visibility back on to see and receive from other devices on this Wi-Fi.';
+  } else {
+    radar.querySelector('b').textContent = 'Looking for devices on this network…';
+    radar.querySelector('.radar__txt span').textContent = 'Open SendIt or LocalSend on another device on the same Wi-Fi and it shows up here.';
+  }
+}
+$('nb-toggle').addEventListener('change', (e) => api('host/nearby', { method: 'POST', body: JSON.stringify({ on: e.target.checked }) }));
+
+function renderOffers(s) {
+  const box = $('offers');
+  const list = s.me.host && s.nearby ? s.nearby.offers : [];
+  const seen = new Set();
+  for (const o of list) {
+    seen.add(o.id);
+    let el = offerEls.get(o.id);
+    if (!el) {
+      const left = Math.max(1000, o.expiresAt - Date.now());
+      const more = o.count - o.names.length;
+      el = h('div', { class: 'slip slip--offer', role: 'group', 'aria-label': 'Incoming files' },
+        h('span', { class: 'peer__icon peer__icon--lg' }, icon(peerIcon(o.type))),
+        h('div', { class: 'slip__txt' },
+          h('b', null, o.from), ` wants to send you ${o.count} file${o.count === 1 ? '' : 's'} · ${bytesLabel(o.bytes)}`,
+          h('span', { class: 'slip__files typed' }, o.names.join('   '), more > 0 ? `   +${more} more` : '')),
+        h('div', { class: 'slip__btns' },
+          h('button', { class: 'btn btn--primary', type: 'button', onclick: () => api(`host/offers/${o.id}/accept`, { method: 'POST' }) }, icon('check'), 'Accept'),
+          h('button', { class: 'btn', type: 'button', onclick: () => api(`host/offers/${o.id}/decline`, { method: 'POST' }) }, 'Decline')),
+        h('i', { class: 'slip__timer', 'aria-hidden': 'true' }));
+      el.querySelector('.slip__timer').style.setProperty('--left', `${left}ms`);
+      offerEls.set(o.id, el);
+      box.append(el);
+    }
+  }
+  for (const [id, el] of offerEls) {
+    if (seen.has(id)) continue;
+    offerEls.delete(id);
+    el.classList.add('slip--out');
+    setTimeout(() => el.remove(), 200);
+  }
+}
+
+// Send browser-side files (picked or dropped in a plain browser) to a nearby device, relayed by the local server.
+async function sendFilesToPeer(id, files) {
+  const peer = peers.find((p) => p.id === id);
+  if (!peer || !files.length) return;
+  const label = files.length === 1 ? files[0].rel || files[0].file.name : `${files.length} files`;
+  const meta = files.map((f, i) => ({ id: `f${i}`, name: f.rel || f.file.name, size: f.file.size, type: f.file.type || '' }));
+  const r = await api(`host/peers/${id}/offer`, { method: 'POST', body: JSON.stringify({ label, files: meta }) }).catch(() => null);
+  if (!r || !r.ok) {
+    const e = r ? await r.json().catch(() => ({})) : {};
+    if (e.error !== 'declined') toast(e.error === 'peer-gone' ? `${peer.name} is no longer on the network.` : e.error === 'busy' ? `${peer.name} is busy.` : `Could not reach ${peer.name}.`);
+    return;
+  }
+  const { sendId } = await r.json();
+  for (let i = 0; i < files.length; i++) {
+    const u = await fetch(`${base}api/host/peers/${id}/upload/${sendId}/f${i}`, { method: 'PUT', credentials: 'same-origin', headers: { 'x-sendit': '1' }, body: files[i].file }).catch(() => null);
+    if (!u || !u.ok) { toast(`Sending to ${peer.name} stopped.`); return; }
+  }
+}
+
+async function dropOnPeer(id, dt) {
+  const entries = [...(dt.items || [])].map((i) => (i.kind === 'file' && i.webkitGetAsEntry ? i.webkitGetAsEntry() : null)).filter(Boolean);
+  const files = [];
+  if (!entries.length) for (const f of dt.files) files.push({ file: f, rel: '' });
+  for (const e of entries) {
+    const out = [];
+    try { await walkEntry(e, out, ''); } catch { continue; }
+    for (const o of out) files.push(e.isDirectory ? o : { file: o.file, rel: '' });
+  }
+  sendFilesToPeer(id, files);
+}
+
+async function pickForPeer(id, kind) {
+  if (hostNative) {
+    const r = await api(`host/peers/${id}/pick`, { method: 'POST', body: JSON.stringify({ kind }) }).catch(() => null);
+    if (r && !r.ok) toast('Could not send. Is the device still on the network?');
+    return;
+  }
+  const input = $(kind === 'folder' ? 'peer-folder-input' : 'peer-file-input');
+  input.dataset.peer = id;
+  input.click();
+}
+$('peer-file-input').addEventListener('change', (e) => { sendFilesToPeer(e.target.dataset.peer, [...e.target.files].map((f) => ({ file: f, rel: '' }))); e.target.value = ''; });
+$('peer-folder-input').addEventListener('change', (e) => { sendFilesToPeer(e.target.dataset.peer, [...e.target.files].map((f) => ({ file: f, rel: f.webkitRelativePath || f.name }))); e.target.value = ''; });
+
 // ---- desktop shell hooks (the Tauri window calls these; a plain browser never does) ----
+const cssPoint = (x, y) => [x / (window.devicePixelRatio || 1), y / (window.devicePixelRatio || 1)];
 window.__sendit = {
-  drag(on) { drop.classList.toggle('is-over', !!on); if (on) showTab('send'); },
-  dropped(n) { drop.classList.remove('is-over'); toast(n ? `Ready for the other laptop: ${n} file${n === 1 ? '' : 's'}` : 'Could not read what you dropped.'); },
+  drag(on, x, y) {
+    if (!on) { drop.classList.remove('is-over'); hoverPeer(null); return; }
+    const card = x == null ? null : peerCardAt(...cssPoint(x, y));
+    hoverPeer(card);
+    drop.classList.toggle('is-over', !card);
+    if (!card) showTab('send');
+  },
+  async dropPaths(paths, x, y) {
+    drop.classList.remove('is-over');
+    const card = peerCardAt(...cssPoint(x, y));
+    hoverPeer(null);
+    if (card) {
+      const r = await api(`host/peers/${card.dataset.id}/send-paths`, { method: 'POST', body: JSON.stringify({ paths }) }).catch(() => null);
+      if (!r || !r.ok) toast('Could not send. Is the device still on the network?');
+      return;
+    }
+    const r = await api('host/add-paths', { method: 'POST', body: JSON.stringify({ paths }) }).catch(() => null);
+    const n = r && r.ok ? (await r.json()).added : 0;
+    toast(n ? `Ready for the other laptop: ${n} file${n === 1 ? '' : 's'}` : 'Could not read what you dropped.');
+  },
 };
 
-// ---- themes ----------------------------------------------------------------
+// ---- links to GitHub: in the desktop window, open in the real browser ----
+document.addEventListener('click', (e) => {
+  const a = e.target.closest && e.target.closest('a[data-ext]');
+  if (!a || !hostNative) return;
+  e.preventDefault();
+  api('host/open-url', { method: 'POST', body: JSON.stringify({ url: a.href }) });
+});
 
-const THEMES = [
-  { id: 'waybill', name: 'Waybill', color: '#2a3099' },
-  { id: 'carbon', name: 'Carbon', color: '#161a47' },
-  { id: 'gate', name: 'Gate board', color: '#0f1013' },
-  { id: 'plain', name: 'Plain', color: '#f6f7f9' },
-];
-function currentTheme() {
-  const saved = localStorage.getItem('sendit-theme');
-  if (THEMES.some((t) => t.id === saved)) return saved;
-  return matchMedia('(prefers-color-scheme: dark)').matches ? 'carbon' : 'waybill';
-}
-function applyTheme(id, persist) {
-  document.documentElement.dataset.theme = id;
-  if (persist) localStorage.setItem('sendit-theme', id);
-  const t = THEMES.find((x) => x.id === id);
-  $('meta-theme').setAttribute('content', t.color);
-  document.querySelectorAll('.themes').forEach((box) => {
-    box.querySelectorAll('.theme').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.theme === id)));
-  });
-  // The gate board's link block is a boarding pass: the scannable block is always showing.
-  if (id === 'gate' && state && state.me.host && $('qrpanel').hidden) $('lb-qr').click();
-}
-function buildThemePickers() {
-  document.querySelectorAll('.themes').forEach((box) => {
-    box.replaceChildren(...THEMES.map((t) => h('button', {
-      class: 'theme', type: 'button', role: 'radio', 'aria-checked': 'false', 'data-theme': t.id, title: t.name,
-      onclick: () => applyTheme(t.id, true),
-    }, h('span', { class: `sw sw--${t.id}`, 'aria-hidden': 'true' }), h('span', null, t.name))));
-    box.addEventListener('keydown', (e) => {
+// ---- appearance: two themes, each light or dark -----------------------------
+
+const T = window.SenditTheme;
+const THEME_NAMES = { waybill: 'Waybill', plain: 'Plain' };
+const MODE_LABEL = { system: 'System', light: 'Light', dark: 'Dark' };
+
+function buildAppearance() {
+  document.querySelectorAll('.appearance').forEach((box) => {
+    const seg = h('div', { class: 'themes', role: 'radiogroup', 'aria-label': 'Theme' },
+      h('i', { class: 'themes__pill', 'aria-hidden': 'true' }),
+      ...T.themes.map((id) => h('button', { class: 'theme', type: 'button', role: 'radio', 'aria-checked': 'false', 'data-theme': id, onclick: () => T.setTheme(id) },
+        h('span', { class: `sw sw--${id}`, 'aria-hidden': 'true' }), h('span', null, THEME_NAMES[id]))));
+    const mode = h('button', { class: 'modebtn', type: 'button', onclick: () => T.cycleMode() },
+      h('span', { class: 'modebtn__icons', 'aria-hidden': 'true' }, icon('auto'), icon('sun'), icon('moon')));
+    box.replaceChildren(seg, mode);
+    seg.addEventListener('keydown', (e) => {
       if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
-      const i = THEMES.findIndex((t) => t.id === document.documentElement.dataset.theme);
-      const n = THEMES[(i + (e.key === 'ArrowRight' ? 1 : THEMES.length - 1)) % THEMES.length];
-      applyTheme(n.id, true);
-      box.querySelector(`[data-theme="${n.id}"]`).focus();
+      const i = T.themes.indexOf(T.theme());
+      const n = T.themes[(i + (e.key === 'ArrowRight' ? 1 : T.themes.length - 1)) % T.themes.length];
+      T.setTheme(n);
+      seg.querySelector(`[data-theme="${n}"]`).focus();
     });
   });
 }
-buildThemePickers();
-applyTheme(currentTheme(), false);
+function syncAppearance() {
+  const t = T.theme();
+  const idx = T.themes.indexOf(t);
+  document.querySelectorAll('.themes').forEach((seg) => {
+    seg.style.setProperty('--i', idx);
+    seg.querySelectorAll('.theme').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.theme === t)));
+  });
+  const pref = T.mode();
+  document.querySelectorAll('.modebtn').forEach((b) => {
+    b.dataset.pref = pref;
+    const label = `Colour mode: ${MODE_LABEL[pref]}${pref === 'system' ? ` (${T.resolved()})` : ''}. Click to change.`;
+    b.setAttribute('aria-label', label);
+    b.title = label;
+  });
+}
+buildAppearance();
+syncAppearance();
+document.addEventListener('sendit-appearance', syncAppearance);
