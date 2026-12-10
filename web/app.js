@@ -856,10 +856,10 @@ function buildPeer(p) {
     input.value = '';
     const files = pendingFiles.get(li.dataset.id);
     if (files) { pendingFiles.delete(li.dataset.id); sendFilesToPeer(li.dataset.id, files, pin); }
-    else if (li.dataset.send) api(`host/sends/${li.dataset.send}/pin`, { method: 'POST', body: JSON.stringify({ pin }) }).catch(() => {});
+    else if (li.dataset.send) api(`${nbp()}sends/${li.dataset.send}/pin`, { method: 'POST', body: JSON.stringify({ pin }) }).catch(() => {});
   });
   li.addEventListener('animationend', (e) => { if (e.animationName === 'peerIn') li.classList.remove('peer--in'); });
-  li.querySelector('.peer__cancel').addEventListener('click', () => { if (li.dataset.send) api(`host/sends/${li.dataset.send}/cancel`, { method: 'POST' }).catch(() => {}); });
+  li.querySelector('.peer__cancel').addEventListener('click', () => { if (li.dataset.send) api(`${nbp()}sends/${li.dataset.send}/cancel`, { method: 'POST' }).catch(() => {}); });
   const tf = li.querySelector('.peer__text');
   li.querySelector('[data-act=text]').addEventListener('click', () => { tf.hidden = !tf.hidden; if (!tf.hidden) tf.querySelector('textarea').focus(); });
   li.querySelector('[data-act=paste]').addEventListener('click', async () => {
@@ -871,7 +871,7 @@ function buildPeer(p) {
     const ta = tf.querySelector('textarea');
     const text = ta.value;
     if (!text.trim()) return ta.focus();
-    const r = await api(`host/peers/${li.dataset.id}/send-text`, { method: 'POST', body: JSON.stringify({ text }) }).catch(() => null);
+    const r = await api(`${nbp()}peers/${li.dataset.id}/send-text`, { method: 'POST', body: JSON.stringify({ text }) }).catch(() => null);
     if (r && r.ok) { ta.value = ''; tf.hidden = true; } else toast('Could not send the text. Is the device still there?');
   });
   li.querySelector('[data-act=files]').addEventListener('click', () => pickForPeer(li.dataset.id, 'files'));
@@ -881,8 +881,8 @@ function buildPeer(p) {
 
 function updatePeer(li, p, send) {
   li.querySelector('.peer__name').textContent = p.name;
-  li.querySelector('.peer__sub').textContent = `${p.ip} · ${p.secure ? 'encrypted' : 'not encrypted'}`;
-  li.title = `${p.name}${p.model ? ` (${p.model})` : ''} · ${p.ip}`;
+  li.querySelector('.peer__sub').textContent = `${p.ip ? `${p.ip} · ` : ''}${p.secure ? 'encrypted' : 'not encrypted'}`;
+  li.title = `${p.name}${p.model ? ` (${p.model})` : ''}${p.ip ? ` · ${p.ip}` : ''}`;
   const box = li.querySelector('.peer__status');
   const busy = send && (send.state === 'waiting' || send.state === 'sending' || send.state === 'pin');
   const needPin = send && send.state === 'pin';
@@ -905,15 +905,20 @@ function updatePeer(li, p, send) {
   }
 }
 
+// Nearby actions go through the host's own routes, or the shared ones when this page is an approved phone.
+const nbp = () => (state && state.me && state.me.host ? 'host/' : 'nearby/');
+
 function renderNearby(s) {
   const host = s.me.host;
   const sec = $('nearby');
-  sec.hidden = !host || !s.nearby;
+  sec.hidden = !s.nearby;
   if (sec.hidden) return;
   const nb = s.nearby;
+  for (const el of sec.querySelectorAll('.switch, .pinbox, .shareline')) el.hidden = !host;
+  $('nb-share').checked = !!nb.share;
   $('nb-toggle').checked = nb.on;
   peers = nb.peers;
-  if (document.activeElement !== $('nb-pin')) $('nb-pin').value = nb.pin || '';
+  if (host && document.activeElement !== $('nb-pin')) $('nb-pin').value = nb.pin || '';
   const latest = new Map();
   for (const sd of nb.sends) if (!latest.has(sd.peer)) latest.set(sd.peer, sd);
 
@@ -951,6 +956,7 @@ $('nb-pin').addEventListener('change', async (e) => {
   if (!r || !r.ok) toast('A PIN can only use letters and digits.');
   else toast(e.target.value.trim() ? 'PIN saved. Senders must type it.' : 'PIN removed.');
 });
+$('nb-share').addEventListener('change', (e) => api('host/share-nearby', { method: 'POST', body: JSON.stringify({ on: e.target.checked }) }).then(() => toast(e.target.checked ? 'Approved devices on your link can now send to nearby devices through this PC.' : 'Approved devices can no longer see nearby devices.')));
 $('nb-toggle').addEventListener('change', (e) => api('host/nearby', { method: 'POST', body: JSON.stringify({ on: e.target.checked }) }));
 
 function renderOffers(s) {
@@ -992,7 +998,7 @@ async function sendFilesToPeer(id, files, pin) {
   if (!peer || !files.length) return;
   const label = files.length === 1 ? files[0].rel || files[0].file.name : `${files.length} files`;
   const meta = files.map((f, i) => ({ id: `f${i}`, name: f.rel || f.file.name, size: f.file.size, type: f.file.type || '' }));
-  const r = await api(`host/peers/${id}/offer`, { method: 'POST', body: JSON.stringify({ label, files: meta, pin }) }).catch(() => null);
+  const r = await api(`${nbp()}peers/${id}/offer`, { method: 'POST', body: JSON.stringify({ label, files: meta, pin }) }).catch(() => null);
   if (!r || !r.ok) {
     const e = r ? await r.json().catch(() => ({})) : {};
     if (e.error === 'pin-required') { pendingFiles.set(id, files); return; }
@@ -1001,7 +1007,7 @@ async function sendFilesToPeer(id, files, pin) {
   }
   const { sendId } = await r.json();
   for (let i = 0; i < files.length; i++) {
-    const u = await fetch(`${base}api/host/peers/${id}/upload/${sendId}/f${i}`, { method: 'PUT', credentials: 'same-origin', headers: { 'x-sendit': '1' }, body: files[i].file }).catch(() => null);
+    const u = await fetch(`${base}api/${nbp()}peers/${id}/upload/${sendId}/f${i}`, { method: 'PUT', credentials: 'same-origin', headers: { 'x-sendit': '1' }, body: files[i].file }).catch(() => null);
     if (!u || !u.ok) { toast(`Sending to ${peer.name} stopped.`); return; }
   }
 }

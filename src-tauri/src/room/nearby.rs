@@ -76,6 +76,8 @@ pub(super) struct PinWait {
     found: Vec<(PathBuf, String, u64)>,
     label: String,
     text: Option<String>,
+    owner: String,
+    via: Option<String>,
     at: Instant,
 }
 
@@ -83,6 +85,8 @@ pub(super) struct Outgoing {
     id: String,
     peer_pid: String,
     peer_alias: String,
+    /// Who started it: the host, or the id of an approved device sending through this PC.
+    owner: String,
     label: String,
     files: usize,
     done_files: usize,
@@ -669,10 +673,13 @@ impl Room {
     }
 
     /// Stop a send that is waiting for the other side or already uploading, and tell the other device.
-    pub(super) fn cancel_send(&self, id: &str) -> bool {
+    pub(super) fn cancel_send(&self, id: &str, only_owner: Option<&str>) -> bool {
         let (stop, n, base, session, live, client) = {
             let st = self.st();
             let Some(o) = st.outgoing.get(id) else { return false };
+            if only_owner.map(|w| w != o.owner).unwrap_or(false) {
+                return false;
+            }
             (o.stop.clone(), o.stop_n.clone(), o.base.clone(), o.session.clone(), o.finished.is_none(), o.client.clone())
         };
         if !live {
@@ -691,7 +698,7 @@ impl Room {
     }
 
     /// Ask the peer to accept these files. Resolves when the person on the other side decides.
-    async fn begin_send(&self, pid: &str, files: Vec<OutFile>, label: String, pin: Option<String>) -> Result<String, (StatusCode, &'static str)> {
+    async fn begin_send(&self, pid: &str, files: Vec<OutFile>, label: String, pin: Option<String>, owner: String, via: Option<String>) -> Result<String, (StatusCode, &'static str)> {
         let Some(peer) = self.find_peer(pid) else { return Err((StatusCode::NOT_FOUND, "peer-gone")) };
         self.st().outgoing.retain(|_, o| !(o.peer_pid == peer.pid && o.state == "pin"));
         if files.is_empty() || files.len() > MAX_FILES {
@@ -708,6 +715,7 @@ impl Room {
                     id: send_id.clone(),
                     peer_pid: peer.pid.clone(),
                     peer_alias: peer.alias.clone(),
+                    owner: owner.clone(),
                     label,
                     files: files.len(),
                     done_files: 0,
@@ -732,7 +740,11 @@ impl Room {
             .iter()
             .map(|f| (f.id.clone(), json!({ "id": f.id, "fileName": f.name, "size": f.size, "fileType": f.mime, "sha256": null, "preview": f.preview })))
             .collect();
-        let body = json!({ "info": self.my_info(), "files": map });
+        let mut info = self.my_info();
+        if let Some(v) = via.as_deref() {
+            info["alias"] = json!(clean(&format!("{v} via {}", self.0.host_name), 48));
+        }
+        let body = json!({ "info": info, "files": map });
         let (stop, stop_n) = self.stopper(&send_id).expect("just inserted");
         let q = match pin.as_deref().filter(|p| !p.is_empty()) {
             Some(p) => format!("?{}", form_urlencoded::Serializer::new(String::new()).append_pair("pin", p).finish()),
@@ -830,14 +842,14 @@ impl Room {
         let files: Vec<OutFile> = found.iter().enumerate().map(|(i, (_, n, s))| OutFile { id: format!("f{i}"), name: n.clone(), size: *s, mime: mime_of(n), preview: None }).collect();
         let me = self.clone();
         tokio::spawn(async move {
-            let send_id = match me.begin_send(&pid, files, label.clone(), pin).await {
+            let send_id = match me.begin_send(&pid, files, label.clone(), pin, HOST_ID.to_string(), None).await {
                 Ok(id) => id,
                 Err((StatusCode::UNAUTHORIZED, _)) => {
                     let mut st = me.st();
                     if st.pin_wait.len() > 16 {
                         st.pin_wait.clear();
                     }
-                    st.pin_wait.insert(pid, PinWait { found, label, text: None, at: Instant::now() });
+                    st.pin_wait.insert(pid, PinWait { found, label, text: None, owner: HOST_ID.to_string(), via: None, at: Instant::now() });
                     return;
                 }
                 Err(_) => return,
@@ -868,15 +880,15 @@ impl Room {
     }
 
     /// Send a short text (a note or the clipboard) to a nearby device. It shows up there as a note.
-    pub(super) fn spawn_send_text(&self, pid: String, text: String, pin: Option<String>) {
+    pub(super) fn spawn_send_text(&self, pid: String, text: String, pin: Option<String>, owner: String, via: Option<String>) {
         let me = self.clone();
         tokio::spawn(async move {
             let len = text.len() as u64;
             let file = OutFile { id: "f0".into(), name: "message.txt".into(), size: len, mime: "text/plain".into(), preview: Some(text.clone()) };
-            let send_id = match me.begin_send(&pid, vec![file], "a text message".into(), pin).await {
+            let send_id = match me.begin_send(&pid, vec![file], "a text message".into(), pin, owner.clone(), via.clone()).await {
                 Ok(id) => id,
                 Err((StatusCode::UNAUTHORIZED, _)) => {
-                    me.st().pin_wait.insert(pid, PinWait { found: Vec::new(), label: String::new(), text: Some(text), at: Instant::now() });
+                    me.st().pin_wait.insert(pid, PinWait { found: Vec::new(), label: String::new(), text: Some(text), owner, via, at: Instant::now() });
                     return;
                 }
                 Err(_) => return,
@@ -887,11 +899,11 @@ impl Room {
     }
 
     /// The person typed the other device's PIN for a send that was waiting for it.
-    fn retry_with_pin(&self, send_id: &str, pin: String) -> bool {
+    fn retry_with_pin(&self, send_id: &str, pin: String, only_owner: Option<&str>) -> bool {
         let pid = {
             let st = self.st();
             match st.outgoing.get(send_id) {
-                Some(o) if o.state == "pin" => o.peer_pid.clone(),
+                Some(o) if o.state == "pin" && only_owner.map(|w| w == o.owner).unwrap_or(true) => o.peer_pid.clone(),
                 _ => return false,
             }
         };
@@ -899,7 +911,7 @@ impl Room {
         let Some(w) = wait else { return false };
         self.st().outgoing.remove(send_id);
         match w.text {
-            Some(t) => self.spawn_send_text(pid, t, Some(pin)),
+            Some(t) => self.spawn_send_text(pid, t, Some(pin), w.owner, w.via),
             None => self.spawn_send(pid, w.found, w.label, Some(pin)),
         }
         true
@@ -921,7 +933,10 @@ impl Room {
     }
 
     /// Forward a browser upload (from this PC's own window) to the peer.
-    async fn relay_file(&self, pid: &str, send_id: &str, file_id: &str, headers: &HeaderMap, body: Body) -> Response<Body> {
+    async fn relay_file(&self, pid: &str, send_id: &str, file_id: &str, owner: &str, headers: &HeaderMap, body: Body) -> Response<Body> {
+        if self.st().outgoing.get(send_id).map(|o| o.owner != owner).unwrap_or(true) {
+            return err(StatusCode::FORBIDDEN, "not-yours");
+        }
         let Some(size) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else {
             return err(StatusCode::LENGTH_REQUIRED, "length-required");
         };
@@ -954,12 +969,102 @@ impl Room {
     }
 }
 
+// ---- Room: approved devices sending through this PC (only when the host allows it) ----
+
+impl Room {
+    /// What an approved device may see: the nearby devices (names and kind, never addresses) and its own sends.
+    pub(super) fn nearby_guest_snapshot(st: &State_, me: &str) -> Value {
+        let mut peers: Vec<&Peer> = st.peers.values().filter(|p| p.seen.elapsed() < PEER_TTL).collect();
+        peers.sort_by(|a, b| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()));
+        let peers: Vec<Value> = peers.iter().map(|p| json!({ "id": p.pid, "name": p.alias, "type": p.device_type, "model": p.model, "secure": p.https })).collect();
+        let mut sends: Vec<&Outgoing> = st.outgoing.values().filter(|o| o.owner == me).collect();
+        sends.sort_by_key(|o| std::cmp::Reverse(o.at));
+        let sends: Vec<Value> = sends
+            .iter()
+            .map(|o| json!({ "id": o.id, "peer": o.peer_pid, "to": o.peer_alias, "label": o.label, "files": o.files, "doneFiles": o.done_files, "total": o.total, "sent": o.sent.load(Ordering::Relaxed), "state": o.state, "secure": o.secure }))
+            .collect();
+        json!({ "on": true, "peers": peers, "offers": [], "sends": sends, "guest": true })
+    }
+
+    /// The same relay the host's own page uses, for approved devices: no local paths, only their own sends.
+    pub(super) async fn guest_nearby(&self, who: &Who, m: &Method, parts: &[&str], headers: &HeaderMap, body: Body) -> Response<Body> {
+        if !who.approved || who.host || !self.nearby_on() {
+            return err(StatusCode::FORBIDDEN, "forbidden");
+        }
+        let via = self.st().devices.get(&who.id).map(|d| clean(&d.name, 24)).filter(|n| !n.is_empty()).unwrap_or_else(|| "A phone".into());
+        match (m.as_str(), parts) {
+            ("POST", ["peers", pid, "offer"]) if wellformed_id(pid) => self.relay_offer(pid, body, &who.id, Some(via)).await,
+            ("PUT", ["peers", pid, "upload", send_id, file_id]) if wellformed_id(pid) && wellformed_id(send_id) && wellformed_id(file_id) => self.relay_file(pid, send_id, file_id, &who.id, headers, body).await,
+            ("POST", ["peers", pid, "send-text"]) if wellformed_id(pid) => {
+                let v = read_json(body, MAX_TEXT + 4096).await.unwrap_or_default();
+                let text = v["text"].as_str().unwrap_or("").to_string();
+                if text.trim().is_empty() || text.len() > MAX_TEXT {
+                    return err(StatusCode::BAD_REQUEST, "bad-text");
+                }
+                if self.find_peer(pid).is_none() {
+                    return err(StatusCode::NOT_FOUND, "peer-gone");
+                }
+                self.spawn_send_text(pid.to_string(), text, None, who.id.clone(), Some(via));
+                json_resp(StatusCode::OK, json!({ "ok": true }))
+            }
+            ("POST", ["sends", id, "cancel"]) if wellformed_id(id) => {
+                if self.cancel_send(id, Some(&who.id)) {
+                    json_resp(StatusCode::OK, json!({ "ok": true }))
+                } else {
+                    err(StatusCode::NOT_FOUND, "gone")
+                }
+            }
+            ("POST", ["sends", id, "pin"]) if wellformed_id(id) => {
+                let v = read_json(body, 1024).await.unwrap_or_default();
+                let pin = clean(v["pin"].as_str().unwrap_or(""), 16);
+                if !pin.is_empty() && self.retry_with_pin(id, pin, Some(&who.id)) {
+                    json_resp(StatusCode::OK, json!({ "ok": true }))
+                } else {
+                    err(StatusCode::NOT_FOUND, "gone")
+                }
+            }
+            _ => err(StatusCode::NOT_FOUND, "unknown"),
+        }
+    }
+}
+
 // ---- Room: host-only routes ------------------------------------------------
 
 const OPEN_OK: &[&str] = &["https://github.com/raj742133", "https://github.com/raj742133/sendit"];
 
 fn open_allowed(u: &str) -> bool {
     OPEN_OK.contains(&u) || (u.starts_with(super::update::PAGE_PREFIX) && !u.contains("..") && u.len() < 200 && u.chars().all(|c| c.is_ascii_alphanumeric() || "/:.-_".contains(c)))
+}
+
+impl Room {
+    /// A browser's file list offered to a nearby device. The browser then uploads each file through `relay_file`.
+    async fn relay_offer(&self, pid: &str, body: Body, owner: &str, via: Option<String>) -> Response<Body> {
+        let v = match read_json(body, 1024 * 1024).await {
+            Ok(v) => v,
+            Err(c) => return err(c, "bad-json"),
+        };
+        let files: Vec<OutFile> = v["files"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| {
+                        let name = clean(f["name"].as_str()?, 400);
+                        Some(OutFile { id: clean(f["id"].as_str()?, 40), mime: f["type"].as_str().filter(|t| !t.is_empty()).map(|t| clean(t, 100)).unwrap_or_else(|| mime_of(&name)), name, size: f["size"].as_u64()?, preview: None })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if files.iter().any(|f| !wellformed_id(&f.id) || f.name.is_empty()) {
+            return err(StatusCode::BAD_REQUEST, "bad-files");
+        }
+        let label = clean(v["label"].as_str().unwrap_or(""), 80);
+        let label = if label.is_empty() { format!("{} files", files.len()) } else { label };
+        let pin = v["pin"].as_str().map(|p| clean(p, 16));
+        match self.begin_send(pid, files, label, pin, owner.to_string(), via).await {
+            Ok(id) => json_resp(StatusCode::OK, json!({ "sendId": id })),
+            Err((code, e)) => err(code, e),
+        }
+    }
 }
 
 impl Room {
@@ -984,7 +1089,7 @@ impl Room {
                 json_resp(StatusCode::OK, json!({ "on": on }))
             }
             ("POST", ["sends", id, "cancel"]) if wellformed_id(id) => {
-                if self.cancel_send(id) {
+                if self.cancel_send(id, None) {
                     json_resp(StatusCode::OK, json!({ "ok": true }))
                 } else {
                     err(StatusCode::NOT_FOUND, "gone")
@@ -999,13 +1104,13 @@ impl Room {
                 if self.find_peer(pid).is_none() {
                     return err(StatusCode::NOT_FOUND, "peer-gone");
                 }
-                self.spawn_send_text(pid.to_string(), text, None);
+                self.spawn_send_text(pid.to_string(), text, None, HOST_ID.to_string(), None);
                 json_resp(StatusCode::OK, json!({ "ok": true }))
             }
             ("POST", ["sends", id, "pin"]) if wellformed_id(id) => {
                 let v = read_json(body, 1024).await.unwrap_or_default();
                 let pin = clean(v["pin"].as_str().unwrap_or(""), 16);
-                if !pin.is_empty() && self.retry_with_pin(id, pin) {
+                if !pin.is_empty() && self.retry_with_pin(id, pin, None) {
                     json_resp(StatusCode::OK, json!({ "ok": true }))
                 } else {
                     err(StatusCode::NOT_FOUND, "gone")
@@ -1024,6 +1129,14 @@ impl Room {
                 } else {
                     err(StatusCode::INTERNAL_SERVER_ERROR, "failed")
                 }
+            }
+            ("POST", ["share-nearby"]) => {
+                let v = read_json(body, 256).await.unwrap_or_default();
+                let on = v["on"].as_bool().unwrap_or(false);
+                self.st().share_nearby = on;
+                self.save();
+                self.notify();
+                json_resp(StatusCode::OK, json!({ "on": on }))
             }
             ("POST", ["pin"]) => {
                 let v = read_json(body, 1024).await.unwrap_or_default();
@@ -1059,34 +1172,8 @@ impl Room {
                     None => err(StatusCode::NOT_FOUND, "gone"),
                 }
             }
-            ("POST", ["peers", pid, "offer"]) if wellformed_id(pid) => {
-                let v = match read_json(body, 1024 * 1024).await {
-                    Ok(v) => v,
-                    Err(c) => return err(c, "bad-json"),
-                };
-                let files: Vec<OutFile> = v["files"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|f| {
-                                let name = clean(f["name"].as_str()?, 400);
-                                Some(OutFile { id: clean(f["id"].as_str()?, 40), mime: f["type"].as_str().filter(|t| !t.is_empty()).map(|t| clean(t, 100)).unwrap_or_else(|| mime_of(&name)), name, size: f["size"].as_u64()?, preview: None })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if files.iter().any(|f| !wellformed_id(&f.id) || f.name.is_empty()) {
-                    return err(StatusCode::BAD_REQUEST, "bad-files");
-                }
-                let label = clean(v["label"].as_str().unwrap_or(""), 80);
-                let label = if label.is_empty() { format!("{} files", files.len()) } else { label };
-                let pin = v["pin"].as_str().map(|p| clean(p, 16));
-                match self.begin_send(pid, files, label, pin).await {
-                    Ok(id) => json_resp(StatusCode::OK, json!({ "sendId": id })),
-                    Err((code, e)) => err(code, e),
-                }
-            }
-            ("PUT", ["peers", pid, "upload", send_id, file_id]) if wellformed_id(pid) && wellformed_id(send_id) && wellformed_id(file_id) => self.relay_file(pid, send_id, file_id, headers, body).await,
+            ("POST", ["peers", pid, "offer"]) if wellformed_id(pid) => self.relay_offer(pid, body, HOST_ID, None).await,
+            ("PUT", ["peers", pid, "upload", send_id, file_id]) if wellformed_id(pid) && wellformed_id(send_id) && wellformed_id(file_id) => self.relay_file(pid, send_id, file_id, HOST_ID, headers, body).await,
             ("POST", ["peers", pid, "pick"]) if wellformed_id(pid) => {
                 let Some(f) = self.0.hooks.pick.clone() else { return err(StatusCode::NOT_IMPLEMENTED, "unsupported") };
                 let v = read_json(body, 1024).await.unwrap_or_default();

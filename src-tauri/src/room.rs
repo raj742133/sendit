@@ -123,6 +123,9 @@ struct Config {
     /// Optional code a sender must type before this device shows an incoming offer.
     #[serde(default)]
     pin: String,
+    /// Let approved phones and laptops on the private link see nearby devices and send to them through this PC.
+    #[serde(default)]
+    share_nearby: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -202,6 +205,7 @@ struct State_ {
     pin_wait: HashMap<String, nearby::PinWait>,
     /// Resumable uploads currently being written, so two requests never append to one partial file.
     resuming: HashSet<String>,
+    share_nearby: bool,
 }
 
 struct Inner {
@@ -435,6 +439,7 @@ impl Room {
                 pin_hits: HashMap::new(),
                 pin_wait: HashMap::new(),
                 resuming: HashSet::new(),
+                share_nearby: cfg.share_nearby,
             }),
             tx,
             shutdown: Mutex::new(None),
@@ -479,6 +484,7 @@ impl Room {
                 nearby: Some(st.nearby),
                 skip_version: st.skip_version.clone(),
                 pin: st.pin.clone(),
+                share_nearby: st.share_nearby,
             }
         };
         if let Ok(s) = serde_json::to_string_pretty(&cfg) {
@@ -630,7 +636,10 @@ impl Room {
             snap["host"] = json!({ "receiveDir": st.receive_dir, "native": self.0.hooks.pick.is_some(), "canChooseFolder": self.0.hooks.choose_folder.is_some() });
             snap["nearby"] = Self::nearby_snapshot(&st);
             snap["update"] = self.update_snapshot(&st);
+            snap["nearby"]["share"] = json!(st.share_nearby);
             snap["shell"] = json!({ "can": self.0.hooks.pick.is_some() && util::shell_menu::available(), "on": self.0.hooks.pick.is_some() && util::shell_menu::enabled() });
+        } else if d.approved && st.share_nearby && st.nearby {
+            snap["nearby"] = Self::nearby_guest_snapshot(&st, &d.id);
         }
         Some(snap)
     }
@@ -837,6 +846,12 @@ impl Room {
             ("DELETE", ["items", id]) if wellformed_id(id) => return self.remove_item(&who, id),
             ("GET", ["batches", id, "zip"]) if wellformed_id(id) => return self.zip(id).await,
             _ => {}
+        }
+        if parts[0] == "nearby" {
+            if !self.st().share_nearby {
+                return err(StatusCode::FORBIDDEN, "not-shared");
+            }
+            return self.guest_nearby(&who, &method, &parts[1..], &headers, req.into_body()).await;
         }
         if parts[0] == "host" {
             if !who.host {

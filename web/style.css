@@ -575,6 +575,9 @@ input, textarea { caret-color: var(--alert); }
 .peer__status[data-state="bad"] { color: var(--alert); }
 .peer__status[data-state="bad"]::before { content: "!"; grid-row: 1; grid-column: 1; width: 18px; height: 18px; border-radius: 50%; background: var(--alert); color: var(--on-alert); font: 700 13px/18px var(--ui); text-align: center; }
 .peer__msg { grid-row: 1; grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+.shareline { display: flex; align-items: center; gap: 8px; margin: 6px 0 0; font-size: 13.5px; color: var(--fg-2); cursor: pointer; }
+.shareline[hidden], .pinbox[hidden], .nearby .switch[hidden] { display: none; }
+.shareline input { accent-color: var(--btn-bg); width: 16px; height: 16px; }
 .pinbox { display: inline-flex; align-items: center; gap: 8px; }
 .pinbox .label { margin: 0; }
 .pinbox input { width: 8.5em; font: 600 14px var(--mono, monospace); letter-spacing: 0.08em; padding: 5px 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: transparent; color: var(--fg); }

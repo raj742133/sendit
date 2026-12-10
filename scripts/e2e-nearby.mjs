@@ -46,7 +46,7 @@ async function start(name, port) {
 }
 async function until(fn, what, ms = 25000) {
   const t = Date.now();
-  for (;;) { const v = await fn(); if (v) return v; if (Date.now() - t > ms) throw new Error('timed out: ' + what); await sleep(300); }
+  for (;;) { const v = await fn(); if (v) return v; if (Date.now() - t > ms) throw new Error('timed out: ' + what + ' | A sends: ' + JSON.stringify((await A.snap()).nearby.sends.map((x) => [x.state, x.label])) + ' | B offers: ' + (await B.snap()).nearby.offers.length); await sleep(300); }
 }
 
 const A = await start('a', 47961);
@@ -84,6 +84,45 @@ try {
   const d = await o2;
   assert.equal(d.status, 403); assert.equal((await d.json()).error, 'declined'); ok('declined offers are refused');
   assert.ok(!fs.existsSync(path.join(B.recv, 'no.txt'))); ok('nothing is written after a decline');
+
+  // approved devices (a phone on the private link) sending through this PC, only when the host allows it
+  const ja = await fetch(A.api('join'), { method: 'POST', headers: { 'x-sendit': '1', 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Phone' }) });
+  const pc = (ja.headers.get('set-cookie') || '').split(';')[0];
+  await fetch(A.api(`host/devices/${pc.split('=')[1].split('.')[0]}/approve`), { method: 'POST', headers: A.H() });
+  const PH = { 'x-sendit': '1', 'content-type': 'application/json', cookie: pc };
+  const phoneSnap = async () => {
+    const ac = new AbortController();
+    const res = await fetch(A.api('events'), { headers: { cookie: pc }, signal: ac.signal });
+    const t = new TextDecoder().decode((await res.body.getReader().read()).value); ac.abort();
+    return JSON.parse(t.match(/data: (.*)\n/)[1]);
+  };
+  assert.ok(!('nearby' in (await phoneSnap()))); ok('by default an approved phone sees no nearby devices');
+  r = await fetch(A.api(`nearby/peers/${peerOfA.id}/send-text`), { method: 'POST', headers: PH, body: JSON.stringify({ text: 'hi' }) });
+  assert.equal(r.status, 403); ok('and cannot send through the host');
+  r = await fetch(A.api('host/share-nearby'), { method: 'POST', headers: PH, body: JSON.stringify({ on: true }) });
+  assert.equal(r.status, 403); ok('a phone cannot switch sharing on for itself');
+  await fetch(A.api('host/share-nearby'), { method: 'POST', headers: A.H(), body: JSON.stringify({ on: true }) });
+  const ps = (await phoneSnap()).nearby;
+  assert.ok(ps && ps.guest && ps.peers.some((p) => p.name === 'test-b')); ok('once the host allows it, the phone sees the nearby devices');
+  assert.ok(ps.peers.every((p) => !('ip' in p) && !('fingerprint' in p))); ok('without their network addresses');
+  r = await fetch(A.api(`nearby/peers/${peerOfA.id}/send-text`), { method: 'POST', headers: PH, body: JSON.stringify({ text: 'from the phone' }) });
+  assert.equal(r.status, 200);
+  const po = await until(async () => (await B.snap()).nearby.offers[0], 'offer from phone');
+  assert.equal(po.from, 'Phone via test-a'); ok('the receiver is told which phone it came from');
+  await fetch(B.api(`host/offers/${po.id}/accept`), { method: 'POST', headers: B.H() });
+  await until(async () => (await B.snap()).items.find((i) => i.kind === 'text' && JSON.stringify(i).includes('from the phone')), 'phone note arrives'); ok('the text from the phone arrives as a note');
+  r = await fetch(A.api(`nearby/peers/${peerOfA.id}/send-paths`), { method: 'POST', headers: PH, body: JSON.stringify({ paths: [path.join(tmp, 'pin-me.txt')] }) });
+  assert.equal(r.status, 404); ok('a phone cannot make the host send files from its disk');
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/send-text`), { method: 'POST', headers: PH, body: JSON.stringify({ text: 'x' }) });
+  assert.equal(r.status, 403); ok('the host-only routes stay closed to phones');
+  const hostOffer = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: JSON.stringify({ label: 'h.txt', files: [{ id: 'f1', name: 'h.txt', size: 1 }] }) });
+  const hostSend = await until(async () => (await A.snap()).nearby.sends.find((x) => x.state === 'waiting'), 'host send waiting');
+  assert.ok(!(await phoneSnap()).nearby.sends.some((x) => x.id === hostSend.id)); ok('a phone does not see the hosts own sends');
+  r = await fetch(A.api(`nearby/sends/${hostSend.id}/cancel`), { method: 'POST', headers: PH });
+  assert.equal(r.status, 404); ok('a phone cannot cancel the hosts send');
+  await fetch(A.api(`host/sends/${hostSend.id}/cancel`), { method: 'POST', headers: A.H() }); await hostOffer;
+  await fetch(A.api('host/share-nearby'), { method: 'POST', headers: A.H(), body: JSON.stringify({ on: false }) });
+  assert.ok(!('nearby' in (await phoneSnap()))); ok('switching sharing off hides the list again');
 
   // cancel while the other side is still deciding
   const o3 = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: JSON.stringify({ label: 'c.txt', files: [{ id: 'f1', name: 'c.txt', size: 1 }] }) });
@@ -133,6 +172,8 @@ try {
   assert.ok(noteItem.fromName); ok('an accepted message lands in Arrivals as a note with its sender');
   assert.ok(!fs.existsSync(path.join(B.recv, 'message.txt'))); ok('no file is written for a message');
 
+  // offers are limited to 8 a minute per sender address, and the run so far used most of them
+  await sleep(66000);
   // PIN on the receiving device
   r = await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: 'bad pin!' }) });
   assert.equal(r.status, 400); ok('a PIN must be letters and digits only');
