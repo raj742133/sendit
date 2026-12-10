@@ -109,6 +109,8 @@ Under 860 px the two sheets collapse into a **Send / Arrivals** tab switch, with
 
 One file, about 5 MB. Double-click it and it runs. Allow it through the firewall on private networks if Windows asks.
 
+**Older versions and other platforms:** every build is kept in [`builds/`](builds/README.md), sorted by platform and version (`builds/windows/v1.0.0/`, and `builds/macos/` once a Mac build exists), each with a SHA-256 checksum.
+
 The other laptop only needs a browser. Windows 10 or 11 is needed on the host.
 
 > The file is not code-signed, so SmartScreen may say "unknown publisher". Choose **More info**, then **Run anyway**. Checksums are on the [release page](https://github.com/raj742133/sendit/releases/latest).
@@ -179,6 +181,8 @@ node scripts/e2e.mjs                               # 28 end-to-end checks
 ```
 
 Copy the built `SendIt.exe` into `dist\` if you want to use `Install.cmd`.
+
+To keep a build next to the earlier ones, bump the version in `package.json` and `src-tauri/tauri.conf.json`, then run `npm run archive -- windows dist/SendIt.exe` (or `-- macos <file>`). It files the build under `builds/<platform>/v<version>/`, writes its checksum and refreshes `builds/README.md`. Existing versions are never overwritten.
 
 `npx tauri build --bundles nsis` also produces a conventional NSIS installer (with the firewall hooks in `src-tauri/installer-hooks.nsh`). It downloads the NSIS toolchain from GitHub on first run, which some antivirus products block, which is why `Install.cmd` exists.
 

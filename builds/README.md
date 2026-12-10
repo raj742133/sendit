@@ -1,0 +1,15 @@
+# Builds
+
+Every build of SendIt, kept per platform and version. Older versions stay here when a new one is added.
+The newest Windows build is also on the [Releases page](https://github.com/raj742133/sendit/releases/latest).
+
+## Windows
+
+| Version | Download | Size | SHA-256 |
+|---|---|---|---|
+| 1.0.0 (latest) | [SendIt-1.0.0-windows-x64.exe](windows/v1.0.0/SendIt-1.0.0-windows-x64.exe) | 4.9 MB | `e2f4b6418db1740b…` |
+
+## macOS
+
+_No build yet._
+

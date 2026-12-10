@@ -13,7 +13,8 @@
     "test": "node scripts/e2e.mjs",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "build": "tauri build --no-bundle",
-    "media": "node scripts/capture.mjs && python scripts/make_gifs.py"
+    "media": "node scripts/capture.mjs && python scripts/make_gifs.py",
+    "archive": "node scripts/archive-build.mjs"
   },
   "devDependencies": {
     "@fontsource/barlow-condensed": "^5.3.1",
