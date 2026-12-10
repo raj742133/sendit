@@ -6,6 +6,10 @@
 
 **Drag a file onto one laptop. It lands on the other. Same Wi-Fi, no cloud, no account.**
 
+<a href="https://github.com/raj742133/sendit/releases/latest/download/SendIt.exe"><img src="docs/img/download.svg" width="460" alt="Download SendIt.exe for Windows"></a>
+<br>
+<sub>Windows 10/11 · unsigned, so SmartScreen may ask: <b>More info → Run anyway</b></sub>
+
 ![Rust](https://img.shields.io/badge/Rust-axum%20%2B%20tokio-b7410e?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?logo=tauri&logoColor=white)
 ![Platform](https://img.shields.io/badge/host-Windows-0078d4?logo=windows&logoColor=white)
@@ -97,7 +101,13 @@ Under 860 px the two sheets collapse into a **Send / Arrivals** tab switch, with
 
 ## Download
 
-**[Download SendIt.exe](https://github.com/raj742133/sendit/releases/latest/download/SendIt.exe)** (about 5 MB, one file, no setup). Double-click it and it runs. Allow it through the firewall on private networks if Windows asks.
+<div align="center">
+
+<a href="https://github.com/raj742133/sendit/releases/latest/download/SendIt.exe"><img src="docs/img/download.svg" width="460" alt="Download SendIt.exe for Windows"></a>
+
+</div>
+
+One file, about 5 MB. Double-click it and it runs. Allow it through the firewall on private networks if Windows asks.
 
 The other laptop only needs a browser. Windows 10 or 11 is needed on the host.
 
