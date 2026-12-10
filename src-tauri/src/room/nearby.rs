@@ -54,6 +54,8 @@ struct OfferFile {
     token: String,
     started: bool,
     done: bool,
+    /// A short message from the sender (LocalSend sends text as a file with a `preview`). Stored as a note, not a file.
+    text: Option<String>,
 }
 
 pub(super) struct Offer {
@@ -73,6 +75,7 @@ pub(super) struct Offer {
 pub(super) struct PinWait {
     found: Vec<(PathBuf, String, u64)>,
     label: String,
+    text: Option<String>,
     at: Instant,
 }
 
@@ -103,6 +106,7 @@ pub(super) struct OutFile {
     name: String,
     size: u64,
     mime: String,
+    preview: Option<String>,
 }
 
 /// Removes a still-undecided offer if the sender gives up while the host is deciding.
@@ -318,7 +322,7 @@ impl Room {
                 json!({
                     "id": o.id, "from": o.alias, "type": o.device_type, "ip": o.from_ip.to_string(), "count": o.files.len(),
                     "bytes": o.files.iter().map(|f| f.size).sum::<u64>(),
-                    "names": o.files.iter().take(4).map(|f| f.segs.join("/")).collect::<Vec<_>>(),
+                    "names": o.files.iter().take(4).map(|f| match &f.text { Some(t) => format!("\u{201c}{}\u{201d}", t.trim().lines().next().unwrap_or("").chars().take(60).collect::<String>()), None => f.segs.join("/") }).collect::<Vec<_>>(),
                     "expiresAt": o.expires_ms,
                 })
             })
@@ -429,7 +433,8 @@ impl Room {
             if id.is_empty() {
                 return err(StatusCode::BAD_REQUEST, "bad-id");
             }
-            files.push(OfferFile { id, segs: if segs.is_empty() { vec!["file".into()] } else { segs }, size, token: rand_b64(16), started: false, done: false });
+            let text = f["preview"].as_str().filter(|t| !t.trim().is_empty() && f["fileType"].as_str().map(|m| m.starts_with("text/")).unwrap_or(false) && size as usize <= MAX_TEXT && t.len() <= MAX_TEXT).map(|t| t.to_string());
+            files.push(OfferFile { id, segs: if segs.is_empty() { vec!["file".into()] } else { segs }, size, token: rand_b64(16), started: false, done: false, text });
         }
 
         let sid = rand_b64(12);
@@ -478,7 +483,7 @@ impl Room {
             return err(StatusCode::BAD_REQUEST, "missing-params");
         }
         // Validate and claim the file under the lock.
-        let (segs, size, alias, fp) = {
+        let (segs, size, alias, fp, is_text) = {
             let mut st = self.st();
             let Some(o) = st.offers.get_mut(&sid) else { return err(StatusCode::FORBIDDEN, "invalid") };
             if !o.accepted || o.from_ip != ip {
@@ -490,8 +495,11 @@ impl Room {
                 return err(StatusCode::FORBIDDEN, "invalid");
             }
             f.started = true;
-            (f.segs.clone(), f.size, alias, fp)
+            (f.segs.clone(), f.size, alias, fp, f.text.is_some())
         };
+        if is_text {
+            return self.take_text(&sid, &fid, &alias, &fp, body).await;
+        }
 
         let base_dir = self.st().receive_dir.clone();
         if tokio::fs::create_dir_all(&base_dir).await.is_err() {
@@ -529,6 +537,57 @@ impl Room {
             }
             Err(r) => r,
         }
+    }
+}
+
+impl Room {
+    /// A message from a nearby device arrives as the body of its "file"; keep it as a note.
+    async fn take_text(&self, sid: &str, fid: &str, alias: &str, fp: &str, body: Body) -> Response<Body> {
+        let bytes = match axum::body::to_bytes(body, MAX_TEXT).await {
+            Ok(b) => b,
+            Err(_) => {
+                if let Some(f) = self.st().offers.get_mut(sid).and_then(|o| o.files.iter_mut().find(|f| f.id == fid)) {
+                    f.started = false;
+                }
+                return err(StatusCode::PAYLOAD_TOO_LARGE, "too-big");
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        {
+            let mut st = self.st();
+            let mut finished = false;
+            if let Some(o) = st.offers.get_mut(sid) {
+                if let Some(f) = o.files.iter_mut().find(|f| f.id == fid) {
+                    f.started = false;
+                    f.done = !text.trim().is_empty();
+                }
+                finished = o.files.iter().all(|f| f.done);
+            }
+            if finished {
+                st.offers.remove(sid);
+            }
+        }
+        if text.trim().is_empty() {
+            return err(StatusCode::BAD_REQUEST, "empty");
+        }
+        let item = Item {
+            id: rand_b64(9),
+            kind: "text",
+            name: text.trim().lines().next().unwrap_or("").chars().take(80).collect(),
+            rel: String::new(),
+            size: text.len() as u64,
+            from: format!("peer:{}", &peer_id(fp)[..8]),
+            from_name: alias.to_string(),
+            at: now_ms(),
+            batch: rand_b64(6),
+            downloads: 0,
+            text: Some(text),
+            path: None,
+            store: Store::Received,
+        };
+        self.add_item(item);
+        self.notify();
+        json_resp(StatusCode::OK, json!({}))
     }
 }
 
@@ -671,7 +730,7 @@ impl Room {
 
         let map: serde_json::Map<String, Value> = files
             .iter()
-            .map(|f| (f.id.clone(), json!({ "id": f.id, "fileName": f.name, "size": f.size, "fileType": f.mime, "sha256": null, "preview": null })))
+            .map(|f| (f.id.clone(), json!({ "id": f.id, "fileName": f.name, "size": f.size, "fileType": f.mime, "sha256": null, "preview": f.preview })))
             .collect();
         let body = json!({ "info": self.my_info(), "files": map });
         let (stop, stop_n) = self.stopper(&send_id).expect("just inserted");
@@ -768,7 +827,7 @@ impl Room {
     /// Offer `found` to the peer and upload each file once they accept. With a wrong or missing PIN the files wait
     /// (see `PinWait`) until the person types the right one.
     fn spawn_send(&self, pid: String, found: Vec<(PathBuf, String, u64)>, label: String, pin: Option<String>) {
-        let files: Vec<OutFile> = found.iter().enumerate().map(|(i, (_, n, s))| OutFile { id: format!("f{i}"), name: n.clone(), size: *s, mime: mime_of(n) }).collect();
+        let files: Vec<OutFile> = found.iter().enumerate().map(|(i, (_, n, s))| OutFile { id: format!("f{i}"), name: n.clone(), size: *s, mime: mime_of(n), preview: None }).collect();
         let me = self.clone();
         tokio::spawn(async move {
             let send_id = match me.begin_send(&pid, files, label.clone(), pin).await {
@@ -778,7 +837,7 @@ impl Room {
                     if st.pin_wait.len() > 16 {
                         st.pin_wait.clear();
                     }
-                    st.pin_wait.insert(pid, PinWait { found, label, at: Instant::now() });
+                    st.pin_wait.insert(pid, PinWait { found, label, text: None, at: Instant::now() });
                     return;
                 }
                 Err(_) => return,
@@ -808,6 +867,25 @@ impl Room {
         });
     }
 
+    /// Send a short text (a note or the clipboard) to a nearby device. It shows up there as a note.
+    pub(super) fn spawn_send_text(&self, pid: String, text: String, pin: Option<String>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let len = text.len() as u64;
+            let file = OutFile { id: "f0".into(), name: "message.txt".into(), size: len, mime: "text/plain".into(), preview: Some(text.clone()) };
+            let send_id = match me.begin_send(&pid, vec![file], "a text message".into(), pin).await {
+                Ok(id) => id,
+                Err((StatusCode::UNAUTHORIZED, _)) => {
+                    me.st().pin_wait.insert(pid, PinWait { found: Vec::new(), label: String::new(), text: Some(text), at: Instant::now() });
+                    return;
+                }
+                Err(_) => return,
+            };
+            me.counter(&send_id).fetch_add(len, Ordering::Relaxed);
+            let _ = me.post_file(&send_id, &pid, "f0", len, reqwest::Body::from(text)).await;
+        });
+    }
+
     /// The person typed the other device's PIN for a send that was waiting for it.
     fn retry_with_pin(&self, send_id: &str, pin: String) -> bool {
         let pid = {
@@ -820,7 +898,10 @@ impl Room {
         let wait = self.st().pin_wait.remove(&pid).filter(|w| w.at.elapsed() < Duration::from_secs(600));
         let Some(w) = wait else { return false };
         self.st().outgoing.remove(send_id);
-        self.spawn_send(pid, w.found, w.label, Some(pin));
+        match w.text {
+            Some(t) => self.spawn_send_text(pid, t, Some(pin)),
+            None => self.spawn_send(pid, w.found, w.label, Some(pin)),
+        }
         true
     }
 
@@ -909,6 +990,18 @@ impl Room {
                     err(StatusCode::NOT_FOUND, "gone")
                 }
             }
+            ("POST", ["peers", pid, "send-text"]) if wellformed_id(pid) => {
+                let v = read_json(body, MAX_TEXT + 4096).await.unwrap_or_default();
+                let text = v["text"].as_str().unwrap_or("").to_string();
+                if text.trim().is_empty() || text.len() > MAX_TEXT {
+                    return err(StatusCode::BAD_REQUEST, "bad-text");
+                }
+                if self.find_peer(pid).is_none() {
+                    return err(StatusCode::NOT_FOUND, "peer-gone");
+                }
+                self.spawn_send_text(pid.to_string(), text, None);
+                json_resp(StatusCode::OK, json!({ "ok": true }))
+            }
             ("POST", ["sends", id, "pin"]) if wellformed_id(id) => {
                 let v = read_json(body, 1024).await.unwrap_or_default();
                 let pin = clean(v["pin"].as_str().unwrap_or(""), 16);
@@ -963,7 +1056,7 @@ impl Room {
                         a.iter()
                             .filter_map(|f| {
                                 let name = clean(f["name"].as_str()?, 400);
-                                Some(OutFile { id: clean(f["id"].as_str()?, 40), mime: f["type"].as_str().filter(|t| !t.is_empty()).map(|t| clean(t, 100)).unwrap_or_else(|| mime_of(&name)), name, size: f["size"].as_u64()? })
+                                Some(OutFile { id: clean(f["id"].as_str()?, 40), mime: f["type"].as_str().filter(|t| !t.is_empty()).map(|t| clean(t, 100)).unwrap_or_else(|| mime_of(&name)), name, size: f["size"].as_u64()?, preview: None })
                             })
                             .collect()
                     })

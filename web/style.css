@@ -579,6 +579,11 @@ input, textarea { caret-color: var(--alert); }
 .pinbox .label { margin: 0; }
 .pinbox input { width: 8.5em; font: 600 14px var(--mono, monospace); letter-spacing: 0.08em; padding: 5px 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: transparent; color: var(--fg); }
 .pinbox input:focus-visible { outline: 2px solid var(--btn-bg); outline-offset: 1px; }
+.peer__text { display: grid; gap: 8px; }
+.peer__text[hidden] { display: none; }
+.peer__text textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 4.5em; font: 14px/1.4 var(--ui); padding: 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: transparent; color: var(--fg); }
+.peer__text textarea:focus-visible { outline: 2px solid var(--btn-bg); outline-offset: 1px; }
+.peer__textbtns { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .peer__pin { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
 .peer__pin[hidden] { display: none; }
 .peer__pin input { flex: 1; min-width: 0; max-width: 11em; font: 600 14px var(--mono, monospace); letter-spacing: 0.08em; padding: 6px 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: transparent; color: var(--fg); }

@@ -798,7 +798,13 @@ function buildPeer(p) {
       h('div', { class: 'peer__txt' }, h('b', { class: 'peer__name' }), h('span', { class: 'peer__sub typed' }))),
     h('div', { class: 'peer__btns' },
       h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-act': 'files' }, icon('up'), 'Send files'),
-      h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'folder' }, icon('folder'), 'Folder')),
+      h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'folder' }, icon('folder'), 'Folder'),
+      h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'text' }, icon('note'), 'Text')),
+    h('form', { class: 'peer__text', hidden: true },
+      h('textarea', { rows: '3', maxlength: '20000', placeholder: 'Type or paste a message', 'aria-label': 'Message to send' }),
+      h('div', { class: 'peer__textbtns' },
+        h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'paste' }, 'Paste clipboard'),
+        h('button', { class: 'btn btn--sm btn--primary', type: 'submit' }, 'Send text'))),
     h('div', { class: 'peer__status', hidden: true },
       h('span', { class: 'peer__spin', 'aria-hidden': 'true' }),
       h('span', { class: 'peer__check', 'aria-hidden': 'true' }, icon('check')),
@@ -820,6 +826,20 @@ function buildPeer(p) {
   });
   li.addEventListener('animationend', (e) => { if (e.animationName === 'peerIn') li.classList.remove('peer--in'); });
   li.querySelector('.peer__cancel').addEventListener('click', () => { if (li.dataset.send) api(`host/sends/${li.dataset.send}/cancel`, { method: 'POST' }).catch(() => {}); });
+  const tf = li.querySelector('.peer__text');
+  li.querySelector('[data-act=text]').addEventListener('click', () => { tf.hidden = !tf.hidden; if (!tf.hidden) tf.querySelector('textarea').focus(); });
+  li.querySelector('[data-act=paste]').addEventListener('click', async () => {
+    try { const t = await navigator.clipboard.readText(); if (t) tf.querySelector('textarea').value = t; else toast('The clipboard is empty.'); }
+    catch { toast('Could not read the clipboard. Paste into the box with Ctrl+V instead.'); }
+  });
+  tf.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ta = tf.querySelector('textarea');
+    const text = ta.value;
+    if (!text.trim()) return ta.focus();
+    const r = await api(`host/peers/${li.dataset.id}/send-text`, { method: 'POST', body: JSON.stringify({ text }) }).catch(() => null);
+    if (r && r.ok) { ta.value = ''; tf.hidden = true; } else toast('Could not send the text. Is the device still there?');
+  });
   li.querySelector('[data-act=files]').addEventListener('click', () => pickForPeer(li.dataset.id, 'files'));
   li.querySelector('[data-act=folder]').addEventListener('click', () => pickForPeer(li.dataset.id, 'folder'));
   return li;

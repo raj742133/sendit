@@ -121,6 +121,18 @@ try {
   assert.equal((await A.snap()).nearby.sends.find((x) => x.id === s4.sendId).state, 'cancelled'); ok('state stays cancelled, not failed');
   assert.ok(!fs.existsSync(path.join(B.recv, 'big.bin'))); ok('no partial file is left under the real name on B');
 
+  // text message to a nearby device
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/send-text`), { method: 'POST', headers: A.H(), body: JSON.stringify({ text: '   ' }) });
+  assert.equal(r.status, 400); ok('an empty text is refused');
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/send-text`), { method: 'POST', headers: A.H(), body: JSON.stringify({ text: 'hello note\nsecond line' }) });
+  assert.equal(r.status, 200);
+  const pt = await until(async () => (await B.snap()).nearby.offers[0], 'text offer');
+  assert.ok(pt.names[0].includes('hello note')); ok('the receiver sees the message itself in the offer');
+  await fetch(B.api(`host/offers/${pt.id}/accept`), { method: 'POST', headers: B.H() });
+  const noteItem = await until(async () => (await B.snap()).items.find((i) => i.kind === 'text' && JSON.stringify(i).includes('second line')), 'note arrives');
+  assert.ok(noteItem.fromName); ok('an accepted message lands in Arrivals as a note with its sender');
+  assert.ok(!fs.existsSync(path.join(B.recv, 'message.txt'))); ok('no file is written for a message');
+
   // PIN on the receiving device
   r = await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: 'bad pin!' }) });
   assert.equal(r.status, 400); ok('a PIN must be letters and digits only');
