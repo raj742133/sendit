@@ -564,7 +564,7 @@ input, textarea { caret-color: var(--alert); }
 .peer__name { font-size: 17px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .peer__sub { font-size: 12.5px; color: var(--fg-2); }
 .peer__btns { display: flex; gap: 8px; flex-wrap: wrap; }
-.peer__status { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 4px 10px; font-size: 14px; }
+.peer__status { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 4px 10px; font-size: 14px; }
 .peer__status[hidden] { display: none; }
 .peer__spin, .peer__check { width: 18px; height: 18px; grid-row: 1; grid-column: 1; }
 .peer__spin { border-radius: 50%; border: 2.5px solid var(--rule-strong); border-top-color: var(--btn-bg); animation: spin 800ms linear infinite; }
@@ -575,6 +575,8 @@ input, textarea { caret-color: var(--alert); }
 .peer__status[data-state="bad"] { color: var(--alert); }
 .peer__status[data-state="bad"]::before { content: "!"; grid-row: 1; grid-column: 1; width: 18px; height: 18px; border-radius: 50%; background: var(--alert); color: var(--on-alert); font: 700 13px/18px var(--ui); text-align: center; }
 .peer__msg { grid-row: 1; grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+.peer__cancel { grid-row: 1; grid-column: 3; }
+.peer__cancel[hidden] { display: none; }
 .bar { grid-column: 1 / -1; position: relative; height: 6px; border-radius: 999px; background: var(--rule); overflow: hidden; }
 .bar i { position: absolute; inset: 0; border-radius: inherit; background: var(--btn-bg); transform-origin: left; transform: scaleX(var(--p, 0)); transition: transform 300ms var(--ease-out); }
 .peer__status[data-state="ok"] .bar i { background: var(--ok); }
@@ -596,6 +598,8 @@ input, textarea { caret-color: var(--alert); }
 .updateband .slip__txt { display: grid; gap: 3px; }
 .up-sub { color: var(--fg-2); font-size: 14.5px; }
 .updateband .bar { margin-top: 6px; max-width: 420px; }
+.up-changes { margin: 6px 0 0; padding: 8px 10px; max-width: 520px; max-height: 160px; overflow: auto; white-space: pre-wrap; font: 13.5px/1.45 var(--ui); color: var(--fg-2); border-left: 2px solid var(--rule); background: transparent; }
+.up-changes[hidden] { display: none; }
 .btn--ghost-quiet { background: transparent; border-color: transparent; color: var(--fg-2); }
 .btn--ghost-quiet:hover { color: var(--fg); background: var(--sheet-a-2); }
 .btn:disabled { opacity: 0.6; cursor: default; }

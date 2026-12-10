@@ -63,13 +63,13 @@ sequenceDiagram
 
 | | |
 |---|---|
-| **Nearby devices** | Finds SendIt and LocalSend apps on the same network by itself (LocalSend v2 protocol, multicast). Send files or folders to a card; the receiver must accept every transfer. A switch turns visibility off. |
+| **Nearby devices** | Finds SendIt and LocalSend apps on the same network by itself (LocalSend v2 protocol, multicast). Send files or folders to a card; the receiver must accept every transfer. A running send shows speed and time left and can be cancelled from the card. A switch turns visibility off. |
 | **Two-way drag and drop** | Files and whole folders, either direction. Large files stream straight to disk instead of sitting in memory. |
 | **Private by default** | A random 128-bit secret in the link, plus the host must approve every new device. |
 | **Notes and links** | Paste text, a link or a snippet and it arrives as a note with a Copy button. Paste a screenshot with `Ctrl+V` and it is sent as a file. |
 | **Folders as `.zip`** | A folder lands as a folder on the host. Guests get it back as a streamed zip. |
 | **QR code** | Scan from a phone on the same Wi-Fi. Pick which network adapter's address to encode if you have several. |
-| **Updates in the app** | Checks GitHub for a newer release, shows a banner, and **Update now** downloads, verifies and installs it. Not available when the exe sits in a protected folder like Program Files; it then links to the release page. |
+| **Updates in the app** | Checks GitHub for a newer release, shows a banner, and **Update now** downloads, verifies the checksum and the author's signature, and installs it. You can read what changed in the banner or skip a version. Not available when the exe sits in a protected folder like Program Files; it then links to the release page. |
 | **Tray app** | Closing the window keeps the link alive. Native notifications for join requests and arrivals. One instance at a time. |
 | **Native touches on the host** | File and folder pickers, drop straight from Explorer, **Show in folder** for anything received. |
 | **No file overwrites** | Name clashes become `report (1).pdf`. Windows-reserved and illegal names are sanitised. |
@@ -165,7 +165,7 @@ Received files are saved to `Downloads\SendIt` by default. Change it at the bott
 | DNS rebinding | The `Host` header must be an IP address or `localhost`. |
 | Path traversal | Upload names and folder paths are sanitised and re-checked to stay inside the receive folder. |
 | Revocable | **New link** rotates the token and host key, drops every device and ends all open streams. |
-| Updates | The desktop app checks GitHub Releases (one HTTPS request, no personal data, on start and every 6 hours) and shows a banner when a newer version exists. **Update now** downloads the release asset from this repo only, checks it against the published `.sha256` file, then replaces itself and restarts (Windows) or opens the dmg (macOS). It never installs anything it cannot verify, and the host has to press the button. |
+| Updates | The desktop app checks GitHub Releases (one HTTPS request, no personal data, on start and every 6 hours) and shows a banner when a newer version exists. **Update now** downloads the release asset from this repo only, checks it against the published `.sha256` file and an Ed25519 signature (`.sig`) made with the author's private key, which stays off GitHub, so a hijacked GitHub account alone cannot push an update. It then replaces itself and restarts (Windows) or opens the dmg (macOS). It never installs anything it cannot verify, and the host has to press the button. A release without a `.sig` (for example a dmg built by CI) is only linked, not installed. To publish: build, run `node scripts/sign-release.mjs sign SendIt.exe <version>`, and upload the exe, `.sha256` and `.sig`. |
 | Firewall | The installer's rule only admits `LocalSubnet`. |
 | Nearby: accept first | Every incoming offer waits for the host to press **Accept**. Nothing is written before that, tokens are per file and single use, the sender's address must match, requests from web pages (an `Origin` header) are refused, and spam is limited (4 pending offers, 8 per minute per address). |
 | Nearby: opt out | **Visible to nearby devices** off stops announcing and stops answering. Files from nearby devices are never shown to browser guests. |

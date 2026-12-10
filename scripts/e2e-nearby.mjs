@@ -4,6 +4,7 @@
 // Usage: node scripts/e2e-nearby.mjs [path-to-sendit-cli.exe]
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -15,7 +16,7 @@ const ok = (n) => { pass++; console.log('  ok  ' + n); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function start(name, port) {
-  const child = spawn(bin, ['--config-dir', path.join(tmp, name, 'cfg'), '--dir', path.join(tmp, name, 'recv'), '--port', String(port), '--no-open', '--json'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(bin, ['--config-dir', path.join(tmp, name, 'cfg'), '--dir', path.join(tmp, name, 'recv'), '--port', String(port), '--name', `test-${name}`, '--no-open', '--json'], { stdio: ['ignore', 'pipe', 'inherit'] });
   const info = await new Promise((resolve, reject) => {
     let buf = '';
     child.stdout.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) resolve(JSON.parse(buf.slice(0, i))); });
@@ -52,9 +53,9 @@ const A = await start('a', 47961);
 const B = await start('b', 47962);
 try {
   // discovery
-  const peerOfA = await until(async () => (await A.snap()).nearby.peers.find((p) => true), 'A discovers B');
+  const peerOfA = await until(async () => (await A.snap()).nearby.peers.find((p) => p.name === 'test-b'), 'A discovers B');
   ok('A discovers B over multicast');
-  const peerOfB = await until(async () => (await B.snap()).nearby.peers[0], 'B discovers A');
+  const peerOfB = await until(async () => (await B.snap()).nearby.peers.find((p) => p.name === 'test-a'), 'B discovers A');
   ok('B discovers A');
   assert.ok(/^[0-9a-f]{16}$/.test(peerOfA.id) && peerOfA.ip); ok('peers carry an opaque id and an address');
 
@@ -81,6 +82,42 @@ try {
   const d = await o2;
   assert.equal(d.status, 403); assert.equal((await d.json()).error, 'declined'); ok('declined offers are refused');
   assert.ok(!fs.existsSync(path.join(B.recv, 'no.txt'))); ok('nothing is written after a decline');
+
+  // cancel while the other side is still deciding
+  const o3 = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: JSON.stringify({ label: 'c.txt', files: [{ id: 'f1', name: 'c.txt', size: 1 }] }) });
+  await until(async () => (await B.snap()).nearby.offers[0], 'offer to cancel');
+  const waitingSend = await until(async () => (await A.snap()).nearby.sends.find((x) => x.state === 'waiting'), 'A shows waiting');
+  r = await fetch(A.api(`host/sends/${waitingSend.id}/cancel`), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 200);
+  const c3 = await o3;
+  assert.equal(c3.status, 410); assert.equal((await c3.json()).error, 'cancelled'); ok('cancelling a waiting send ends the request');
+  await until(async () => !(await B.snap()).nearby.offers.length, 'offer withdrawn on B'); ok('the offer disappears from B');
+  assert.equal((await A.snap()).nearby.sends.find((x) => x.id === waitingSend.id).state, 'cancelled'); ok('A marks it cancelled');
+  r = await fetch(A.api(`host/sends/${waitingSend.id}/cancel`), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 404); ok('cancelling twice is refused');
+  r = await fetch(A.api('host/sends/nope/cancel'), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 404); ok('cancelling an unknown send is refused');
+
+  // cancel in the middle of an upload
+  const o4 = fetch(A.api(`host/peers/${peerOfA.id}/offer`), { method: 'POST', headers: A.H(), body: JSON.stringify({ label: 'big.bin', files: [{ id: 'f1', name: 'big.bin', size: 1000000 }] }) });
+  const p4 = await until(async () => (await B.snap()).nearby.offers[0], 'offer for big file');
+  await fetch(B.api(`host/offers/${p4.id}/accept`), { method: 'POST', headers: B.H() });
+  const s4 = await (await o4).json();
+  const up = await new Promise((resolve) => {
+    const rq = http.request(A.api(`host/peers/${peerOfA.id}/upload/${s4.sendId}/f1`), { method: 'PUT', headers: { 'x-sendit': '1', cookie: A.H().cookie, 'content-length': '1000000' } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    rq.on('error', () => resolve('aborted'));
+    rq.write(Buffer.alloc(300000));
+    setTimeout(async () => {
+      const mid = (await A.snap()).nearby.sends.find((x) => x.id === s4.sendId);
+      assert.equal(mid.state, 'sending'); assert.ok(mid.sent > 0 && mid.sent < mid.total); ok('a running send reports bytes sent so far');
+      const cr = await fetch(A.api(`host/sends/${s4.sendId}/cancel`), { method: 'POST', headers: A.H() });
+      assert.equal(cr.status, 200);
+      setTimeout(() => rq.destroy(), 1500);
+    }, 800);
+  });
+  assert.notEqual(up, 200); ok('the upload stops when cancelled');
+  assert.equal((await A.snap()).nearby.sends.find((x) => x.id === s4.sendId).state, 'cancelled'); ok('state stays cancelled, not failed');
+  assert.ok(!fs.existsSync(path.join(B.recv, 'big.bin'))); ok('no partial file is left under the real name on B');
 
   // folder + native-protocol client (what a LocalSend app does), raw
   const base = `${B.origin}/api/localsend/v2`;

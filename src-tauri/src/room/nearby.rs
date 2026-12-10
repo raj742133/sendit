@@ -78,7 +78,9 @@ pub(super) struct Outgoing {
     done_files: usize,
     total: u64,
     sent: Arc<AtomicU64>,
-    state: &'static str, // waiting | sending | done | declined | busy | pin | failed
+    state: &'static str, // waiting | sending | done | declined | busy | pin | failed | cancelled
+    stop: Arc<AtomicBool>,
+    stop_n: Arc<tokio::sync::Notify>,
     session: String,
     tokens: HashMap<String, String>,
     base: String,
@@ -541,12 +543,40 @@ impl Room {
 
     fn set_send_state(&self, id: &str, state: &'static str) {
         if let Some(o) = self.st().outgoing.get_mut(id) {
-            o.state = state;
-            if matches!(state, "done" | "declined" | "busy" | "pin" | "failed") {
-                o.finished = Some(Instant::now());
+            if o.finished.is_none() {
+                o.state = state;
+                if matches!(state, "done" | "declined" | "busy" | "pin" | "failed" | "cancelled") {
+                    o.finished = Some(Instant::now());
+                }
             }
         }
         self.notify();
+    }
+
+    fn stopper(&self, id: &str) -> Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)> {
+        self.st().outgoing.get(id).map(|o| (o.stop.clone(), o.stop_n.clone()))
+    }
+
+    /// Stop a send that is waiting for the other side or already uploading, and tell the other device.
+    pub(super) fn cancel_send(&self, id: &str) -> bool {
+        let (stop, n, base, session, live) = {
+            let st = self.st();
+            let Some(o) = st.outgoing.get(id) else { return false };
+            (o.stop.clone(), o.stop_n.clone(), o.base.clone(), o.session.clone(), o.finished.is_none())
+        };
+        if !live {
+            return false;
+        }
+        stop.store(true, Ordering::SeqCst);
+        n.notify_one();
+        self.set_send_state(id, "cancelled");
+        if !session.is_empty() {
+            let (http, url) = (self.0.http.clone(), format!("{base}/api/localsend/v2/cancel?sessionId={session}"));
+            tokio::spawn(async move {
+                let _ = http.post(url).timeout(Duration::from_secs(5)).send().await;
+            });
+        }
+        true
     }
 
     /// Ask the peer to accept these files. Resolves when the person on the other side decides.
@@ -571,6 +601,8 @@ impl Room {
                     total: files.iter().map(|f| f.size).sum(),
                     sent,
                     state: "waiting",
+                    stop: Arc::new(AtomicBool::new(false)),
+                    stop_n: Arc::new(tokio::sync::Notify::new()),
                     session: String::new(),
                     tokens: HashMap::new(),
                     base: peer.base(),
@@ -586,7 +618,15 @@ impl Room {
             .map(|f| (f.id.clone(), json!({ "id": f.id, "fileName": f.name, "size": f.size, "fileType": f.mime, "sha256": null, "preview": null })))
             .collect();
         let body = json!({ "info": self.my_info(), "files": map });
-        let resp = self.0.http.post(format!("{}/api/localsend/v2/prepare-upload", peer.base())).timeout(Duration::from_secs(90)).json(&body).send().await;
+        let (stop, stop_n) = self.stopper(&send_id).expect("just inserted");
+        let req = self.0.http.post(format!("{}/api/localsend/v2/prepare-upload", peer.base())).timeout(Duration::from_secs(90)).json(&body).send();
+        let resp = tokio::select! {
+            r = req => r,
+            _ = stop_n.notified() => return Err((StatusCode::GONE, "cancelled")),
+        };
+        if stop.load(Ordering::SeqCst) {
+            return Err((StatusCode::GONE, "cancelled"));
+        }
         let (state, code): (&'static str, (StatusCode, &'static str)) = match resp {
             Ok(r) => match r.status().as_u16() {
                 200 => {
@@ -629,14 +669,15 @@ impl Room {
             (o.base.clone(), o.session.clone(), t.clone())
         };
         let qs = form_urlencoded::Serializer::new(String::new()).append_pair("sessionId", &session).append_pair("fileId", file_id).append_pair("token", &token).finish();
-        let r = self
-            .0
-            .http
-            .post(format!("{base}/api/localsend/v2/upload?{qs}"))
-            .header(header::CONTENT_LENGTH, size)
-            .body(body)
-            .send()
-            .await;
+        let Some((stop, stop_n)) = self.stopper(send_id) else { return Err(()) };
+        if stop.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        let req = self.0.http.post(format!("{base}/api/localsend/v2/upload?{qs}")).header(header::CONTENT_LENGTH, size).body(body).send();
+        let r = tokio::select! {
+            r = req => r,
+            _ = stop_n.notified() => return Err(()),
+        };
         let ok = r.map(|r| r.status().is_success()).unwrap_or(false);
         if !ok {
             self.set_send_state(send_id, "failed");
@@ -767,6 +808,13 @@ impl Room {
                     tokio::task::spawn_blocking(move || me.send_announce(true));
                 }
                 json_resp(StatusCode::OK, json!({ "on": on }))
+            }
+            ("POST", ["sends", id, "cancel"]) if wellformed_id(id) => {
+                if self.cancel_send(id) {
+                    json_resp(StatusCode::OK, json!({ "ok": true }))
+                } else {
+                    err(StatusCode::NOT_FOUND, "gone")
+                }
             }
             ("POST", ["offers", id, action]) if wellformed_id(id) && matches!(*action, "accept" | "decline") => {
                 let tx = {

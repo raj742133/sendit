@@ -1,6 +1,6 @@
 [package]
 name = "sendit"
-version = "1.1.0"
+version = "1.2.0"
 description = "Send files between your laptops over the same Wi-Fi."
 authors = ["SendIt"]
 edition = "2021"
@@ -44,6 +44,7 @@ rust-embed = { version = "8.14.0", features = ["debug-embed"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+ed25519-dalek = { version = "2", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
 subtle = "2.6.1"
 tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }

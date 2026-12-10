@@ -749,11 +749,39 @@ function hoverPeer(card) {
   drop.classList.toggle('is-dim', !!card);
 }
 
+// Speed is smoothed over the last few polls so the number does not jump around.
+const speeds = new Map();
+function speedOf(send) {
+  const now = performance.now();
+  let s = speeds.get(send.id);
+  if (!s) { s = { t: now, sent: send.sent, bps: 0 }; speeds.set(send.id, s); }
+  const dt = (now - s.t) / 1000;
+  if (dt >= 0.5 && send.sent >= s.sent) {
+    const inst = (send.sent - s.sent) / dt;
+    s.bps = s.bps ? s.bps * 0.65 + inst * 0.35 : inst;
+    s.t = now;
+    s.sent = send.sent;
+  }
+  return s.bps;
+}
+function fmtEta(sec) {
+  if (!isFinite(sec) || sec < 0) return '';
+  if (sec < 60) return `${Math.max(1, Math.round(sec))} s left`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} min ${String(Math.round(sec % 60)).padStart(2, '0')} s left`;
+  return `${Math.floor(sec / 3600)} h ${String(Math.round((sec % 3600) / 60)).padStart(2, '0')} min left`;
+}
+
 function sendStatus(send) {
   const pct = send.total ? Math.min(100, Math.round((send.sent / send.total) * 100)) : 0;
   switch (send.state) {
     case 'waiting': return { cls: 'wait', text: `Waiting for them to accept ${send.label}…`, p: null };
-    case 'sending': return { cls: 'go', text: `Sending ${send.label}  ${pct}%`, p: send.total ? send.sent / send.total : 0 };
+    case 'sending': {
+      const bps = speedOf(send);
+      const bits = [`Sending ${send.label}  ${pct}%`];
+      if (bps > 1024) { bits.push(`${fmtSize(Math.round(bps))}/s`); const eta = fmtEta((send.total - send.sent) / bps); if (eta && pct < 100) bits.push(eta); }
+      return { cls: 'go', text: bits.join(' · '), p: send.total ? send.sent / send.total : 0 };
+    }
+    case 'cancelled': return { cls: 'bad', text: 'Cancelled.', p: null };
     case 'done': return { cls: 'ok', text: `Sent ${send.label}`, p: 1 };
     case 'declined': return { cls: 'bad', text: 'They declined.', p: null };
     case 'busy': return { cls: 'bad', text: 'They are busy. Try again in a moment.', p: null };
@@ -774,8 +802,10 @@ function buildPeer(p) {
       h('span', { class: 'peer__spin', 'aria-hidden': 'true' }),
       h('span', { class: 'peer__check', 'aria-hidden': 'true' }, icon('check')),
       h('span', { class: 'peer__msg' }),
+      h('button', { class: 'btn btn--sm btn--bare peer__cancel', type: 'button', hidden: true }, icon('x'), 'Cancel'),
       h('div', { class: 'bar' }, h('i'))));
   li.addEventListener('animationend', (e) => { if (e.animationName === 'peerIn') li.classList.remove('peer--in'); });
+  li.querySelector('.peer__cancel').addEventListener('click', () => { if (li.dataset.send) api(`host/sends/${li.dataset.send}/cancel`, { method: 'POST' }).catch(() => {}); });
   li.querySelector('[data-act=files]').addEventListener('click', () => pickForPeer(li.dataset.id, 'files'));
   li.querySelector('[data-act=folder]').addEventListener('click', () => pickForPeer(li.dataset.id, 'folder'));
   return li;
@@ -789,6 +819,9 @@ function updatePeer(li, p, send) {
   const busy = send && (send.state === 'waiting' || send.state === 'sending');
   li.querySelectorAll('.peer__btns .btn').forEach((b) => { b.disabled = !!busy; });
   box.hidden = !send;
+  const cx = li.querySelector('.peer__cancel');
+  cx.hidden = !busy;
+  if (busy) li.dataset.send = send.id; else delete li.dataset.send;
   if (send) {
     const st = sendStatus(send);
     const was = box.dataset.state;
@@ -923,6 +956,7 @@ $('peer-folder-input').addEventListener('change', (e) => { sendFilesToPeer(e.tar
 const UP_ERR = {
   offline: 'Could not reach GitHub.', 'github-error': 'GitHub did not answer. Try again later.', 'no-release': 'No release found yet.', 'bad-response': 'GitHub sent something unexpected.',
   'checksum-mismatch': 'The download did not match its checksum, so it was not installed.', 'no-checksum': 'This release has no checksum file, so SendIt will not install it. Download it from the release page.',
+  'no-signature': 'This release is not signed, so SendIt will not install it. Download it from the release page.', 'bad-signature': 'The download is not signed by the SendIt author, so it was not installed.',
   'download-failed': 'The download failed. Try again.', disk: 'Could not write the download to disk.', 'too-big': 'The download is larger than expected, so it was stopped.', spawn: 'Could not start the installer step.',
 };
 let upDismissed = sessionStorage.getItem('sendit-up-later') || '';
@@ -933,7 +967,7 @@ function renderUpdate(s) {
   $('up-check').hidden = !u;
   if (!u) { el.hidden = true; return; }
   const live = ['available', 'downloading', 'ready', 'error'].includes(u.state) && u.latest;
-  el.hidden = !live || (u.state === 'available' && upDismissed === u.latest);
+  el.hidden = !live || (u.state === 'available' && (upDismissed === u.latest || u.skipped));
   if (el.hidden) return;
   const pct = u.size ? Math.min(1, u.done / u.size) : 0;
   const go = $('up-go');
@@ -941,6 +975,8 @@ function renderUpdate(s) {
   $('up-bar').querySelector('i').style.setProperty('--p', pct);
   $('up-notes').hidden = !u.page;
   $('up-later').hidden = u.state !== 'available';
+  $('up-skip').hidden = u.state !== 'available';
+  if (u.state !== 'available') $('up-changes').hidden = true;
   go.disabled = u.state === 'downloading' || u.state === 'ready';
   if (u.state === 'downloading') {
     $('up-title').textContent = `Downloading SendIt ${u.latest}`;
@@ -963,7 +999,16 @@ function renderUpdate(s) {
     if (u.canInstall && !(u.state === 'error' && !u.latest)) api('host/update/install', { method: 'POST' }).then(async (r) => { if (!r.ok) toast(UP_ERR[(await r.json().catch(() => ({}))).error] || 'Could not start the update. Open the release page instead.'); });
     else openExternal(u.page);
   };
-  $('up-notes').onclick = () => openExternal(u.page);
+  const notes = (u.notes || '').replace(/\*\*|`/g, '').replace(/^\s*[-*] /gm, '• ').trim();
+  $('up-notes').textContent = notes ? 'What changed' : 'Release page';
+  $('up-notes').onclick = () => {
+    const box = $('up-changes');
+    if (!notes) return openExternal(u.page);
+    box.textContent = notes;
+    box.hidden = !box.hidden;
+    $('up-notes').textContent = box.hidden ? 'What changed' : 'Hide changes';
+  };
+  $('up-skip').onclick = () => api('host/update/skip', { method: 'POST' }).then(() => { el.hidden = true; toast(`Skipped ${u.latest}. Check for updates brings it back.`); });
   $('up-later').onclick = () => { upDismissed = u.latest; sessionStorage.setItem('sendit-up-later', u.latest); el.hidden = true; };
 }
 function openExternal(url) {

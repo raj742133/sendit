@@ -3,7 +3,9 @@
 //!
 //! What is sent: one HTTPS GET to api.github.com with a `SendIt/<version>` user agent. Nothing
 //! about the user or their files. What is installed: only an asset served from this repo's
-//! release downloads, and only if its SHA-256 matches the `<asset>.sha256` file published with it.
+//! release downloads, only if its SHA-256 matches the `<asset>.sha256` file published with it, and
+//! only if `<asset>.sig` is a valid Ed25519 signature (made with `scripts/sign-release.mjs`) by the
+//! key built into this app, so a hijacked GitHub account alone cannot push an update.
 //! Windows replaces its own exe through a small helper script after quitting; macOS downloads the
 //! dmg and opens it (drag to Applications). Install is offered only in the desktop app.
 use super::*;
@@ -15,6 +17,29 @@ const API: &str = "https://api.github.com/repos/raj742133/sendit/releases/latest
 const DL_PREFIX: &str = "https://github.com/raj742133/sendit/releases/download/";
 pub(super) const PAGE_PREFIX: &str = "https://github.com/raj742133/sendit/releases";
 const MAX_ASSET: u64 = 300 * 1024 * 1024;
+/// Public half of the release signing key. The private half stays on the maintainer's PC.
+const UPDATE_PUBKEY: &str = "ab58898a44fd14e650440420913a9cb8dcda785ad16e34bc2734a2c0ff9b975d";
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+/// Does `sig_hex` sign exactly this version, file name and SHA-256 under `pubkey_hex`?
+fn signature_ok(pubkey_hex: &str, version: &str, asset: &str, sha_hex: &str, sig_hex: &str) -> bool {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let (Some(pk), Some(sg)) = (unhex(pubkey_hex), unhex(sig_hex.split_whitespace().next().unwrap_or(""))) else { return false };
+    let (Ok(pk), Ok(sg)): (Result<[u8; 32], _>, Result<[u8; 64], _>) = (pk.try_into(), sg.try_into()) else { return false };
+    let Ok(key) = VerifyingKey::from_bytes(&pk) else { return false };
+    let msg = format!("sendit-update-v1
+{version}
+{asset}
+{sha_hex}");
+    key.verify(msg.as_bytes(), &Signature::from_bytes(&sg)).is_ok()
+}
 const RECHECK: Duration = Duration::from_secs(6 * 3600);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -27,6 +52,7 @@ pub(super) struct Update {
     pub page: String,
     pub asset: String,
     pub sums: String,
+    pub sig: String,
     pub size: u64,
     pub done: u64,
     pub error: String,
@@ -96,8 +122,8 @@ impl Room {
         let u = &st.update;
         json!({
             "state": if u.state.is_empty() { "idle" } else { &u.state }, "current": current(), "latest": u.latest, "notes": u.notes, "page": u.page,
-            "size": u.size, "done": u.done, "error": u.error, "restarting": u.restarting,
-            "canInstall": self.0.hooks.pick.is_some() && asset_name().is_some() && !u.asset.is_empty(),
+            "size": u.size, "done": u.done, "error": u.error, "restarting": u.restarting, "skipped": !u.latest.is_empty() && u.latest == st.skip_version,
+            "canInstall": self.0.hooks.pick.is_some() && asset_name().is_some() && !u.asset.is_empty() && !u.sums.is_empty() && !u.sig.is_empty(),
         })
     }
 
@@ -160,13 +186,19 @@ impl Room {
             return Ok(None);
         }
         let find = |name: &str| v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(name)).cloned());
-        let (mut asset, mut sums, mut size) = (String::new(), String::new(), 0u64);
+        let (mut asset, mut sums, mut sig, mut size) = (String::new(), String::new(), String::new(), 0u64);
         if let Some(n) = asset_name() {
             if let Some(a) = find(n) {
                 let url = a["browser_download_url"].as_str().unwrap_or("");
                 if url.starts_with(DL_PREFIX) {
                     asset = url.to_string();
                     size = a["size"].as_u64().unwrap_or(0);
+                    if let Some(s) = find(&format!("{n}.sig")) {
+                        let su = s["browser_download_url"].as_str().unwrap_or("");
+                        if su.starts_with(DL_PREFIX) {
+                            sig = su.to_string();
+                        }
+                    }
                     if let Some(s) = find(&format!("{n}.sha256")) {
                         let su = s["browser_download_url"].as_str().unwrap_or("");
                         if su.starts_with(DL_PREFIX) {
@@ -178,7 +210,7 @@ impl Room {
         }
         let page = v["html_url"].as_str().filter(|u| u.starts_with(PAGE_PREFIX)).unwrap_or(PAGE_PREFIX).to_string();
         let notes: String = v["body"].as_str().unwrap_or("").chars().filter(|c| !c.is_control() || *c == '\n').take(600).collect();
-        Ok(Some(Update { state: "available".into(), latest: tag.trim_start_matches('v').to_string(), notes, page, asset, sums, size, ..Default::default() }))
+        Ok(Some(Update { state: "available".into(), latest: tag.trim_start_matches('v').to_string(), notes, page, asset, sums, sig, size, ..Default::default() }))
     }
 
     /// Download, verify and apply the update that `check_update` found.
@@ -191,7 +223,7 @@ impl Room {
             if st.update.state != "available" && st.update.state != "error" {
                 return Err("nothing-to-install");
             }
-            if st.update.asset.is_empty() || st.update.sums.is_empty() {
+            if st.update.asset.is_empty() || st.update.sums.is_empty() || st.update.sig.is_empty() {
                 return Err("no-asset");
             }
             st.update.state = "downloading".into();
@@ -228,6 +260,13 @@ impl Room {
             }
             h
         };
+        let sig = {
+            let t = c.get(&u.sig).timeout(Duration::from_secs(20)).send().await.map_err(|_| "offline")?;
+            if !t.status().is_success() {
+                return Err("no-signature");
+            }
+            t.text().await.map_err(|_| "offline")?
+        };
         let r = c.get(&u.asset).send().await.map_err(|_| "offline")?;
         if !r.status().is_success() {
             return Err("download-failed");
@@ -261,6 +300,10 @@ impl Room {
         if !safe_eq(&got, &want) {
             let _ = std::fs::remove_dir_all(&dir);
             return Err("checksum-mismatch");
+        }
+        if !signature_ok(UPDATE_PUBKEY, &u.latest, asset_name().unwrap_or(""), &got, &sig) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("bad-signature");
         }
         self.set_upd(|x| {
             x.done = done;
@@ -305,8 +348,21 @@ impl Room {
     pub(super) async fn host_update(&self, m: &str, parts: &[&str]) -> Response<Body> {
         match (m, parts) {
             ("POST", ["check"]) => {
+                // Asking by hand brings a skipped version back.
+                self.st().skip_version.clear();
+                self.save();
                 self.check_update(true).await;
                 json_resp(StatusCode::OK, self.update_snapshot(&self.st()))
+            }
+            ("POST", ["skip"]) => {
+                let v = self.upd().latest;
+                if v.is_empty() {
+                    return err(StatusCode::CONFLICT, "nothing-to-skip");
+                }
+                self.st().skip_version = v;
+                self.save();
+                self.notify();
+                json_resp(StatusCode::OK, json!({ "ok": true }))
             }
             ("POST", ["install"]) => match self.install_update().await {
                 Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
@@ -319,7 +375,52 @@ impl Room {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{newer, signature_ok};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn signatures_bind_version_file_and_hash() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = hex(sk.verifying_key().as_bytes());
+        let sha = "ab".repeat(32);
+        let sig = hex(&sk.sign(format!("sendit-update-v1
+1.2.0
+SendIt.exe
+{sha}").as_bytes()).to_bytes());
+        assert!(signature_ok(&pk, "1.2.0", "SendIt.exe", &sha, &sig));
+        assert!(signature_ok(&pk, "1.2.0", "SendIt.exe", &sha, &format!("{sig}
+")), "trailing newline in the .sig file is fine");
+        assert!(!signature_ok(&pk, "1.2.1", "SendIt.exe", &sha, &sig), "another version");
+        assert!(!signature_ok(&pk, "1.2.0", "SendIt.dmg", &sha, &sig), "another file");
+        assert!(!signature_ok(&pk, "1.2.0", "SendIt.exe", &"cd".repeat(32), &sig), "another hash");
+        let other = hex(SigningKey::from_bytes(&[9u8; 32]).verifying_key().as_bytes());
+        assert!(!signature_ok(&other, "1.2.0", "SendIt.exe", &sha, &sig), "another key");
+        assert!(!signature_ok(&pk, "1.2.0", "SendIt.exe", &sha, ""), "empty");
+        assert!(!signature_ok(&pk, "1.2.0", "SendIt.exe", &sha, "zz"), "not hex");
+        assert!(!signature_ok(&pk, "1.2.0", "SendIt.exe", &sha, &sig[..100]), "truncated");
+    }
+
+    /// Made by `node scripts/sign-release.mjs sign SendIt.exe 0.0.0` with the real key, so this also
+    /// proves the script and the app agree on the message format.
+    #[test]
+    fn signature_from_the_release_script_verifies() {
+        let sha = "9a573fcc2a7b51d2f7b145631a0ff80526970f1f7ec1238ba6ddefad47dc7c0c";
+        let sig = "f437b17aae789f4923923ae3954358d89079d502786ffbd8689ae9bc0dfd911b45a66281e857e88b4a557b76e2826d87cfacbc72961ab8372e5e7ecd89bf970b";
+        assert!(signature_ok(super::UPDATE_PUBKEY, "0.0.0", "SendIt.exe", sha, sig));
+        assert!(!signature_ok(super::UPDATE_PUBKEY, "0.0.1", "SendIt.exe", sha, sig));
+    }
+
+    #[test]
+    fn built_in_key_is_a_valid_public_key() {
+        let k = super::unhex(super::UPDATE_PUBKEY).unwrap();
+        assert_eq!(k.len(), 32);
+        assert!(ed25519_dalek::VerifyingKey::from_bytes(&k.try_into().unwrap()).is_ok());
+    }
+
     #[test]
     fn compares_versions() {
         assert!(newer("v1.2.0", "1.1.0"));

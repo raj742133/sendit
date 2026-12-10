@@ -43,9 +43,19 @@ try {
   r = await fetch(A('host/update/install'), { method: 'POST', headers: H });
   assert.equal(r.status, 409); assert.equal((await r.json()).error, 'cannot-install'); ok('install is refused outside the desktop app');
 
+  assert.equal(u.skipped, false);
+  r = await fetch(A('host/update/skip'), { method: 'POST', headers: H });
+  assert.equal(r.status, 200);
+  assert.equal((await snap()).update.skipped, true); ok('skipping a version marks it skipped in the snapshot');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, 'cfg', 'config.json'), 'utf8')).skipVersion, '99.0.0'); ok('the skipped version is saved, so it stays skipped after a restart');
+  u = await (await fetch(A('host/update/check'), { method: 'POST', headers: H })).json();
+  assert.equal(u.skipped, false); ok('checking by hand brings a skipped version back');
+
   tag = 'v0.0.1';
   u = await (await fetch(A('host/update/check'), { method: 'POST', headers: H })).json();
   assert.equal(u.state, 'none'); ok('an older release is ignored');
+  r = await fetch(A('host/update/skip'), { method: 'POST', headers: H });
+  assert.equal(r.status, 409); ok('there is nothing to skip when no update is available');
 
   r = await fetch(A('host/open-url'), { method: 'POST', headers: H, body: JSON.stringify({ url: 'https://github.com/raj742133/sendit/releases/tag/v1.2.0' }) });
   assert.equal(r.status, 200); ok('release pages can be opened');

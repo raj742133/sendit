@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -116,6 +116,9 @@ struct Config {
     device_id: String,
     #[serde(default)]
     nearby: Option<bool>,
+    /// An update version the person chose to skip. A newer one is offered again.
+    #[serde(default)]
+    skip_version: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -187,6 +190,7 @@ struct State_ {
     outgoing: HashMap<String, Outgoing>,
     offer_hits: HashMap<IpAddr, Vec<Instant>>,
     update: Update,
+    skip_version: String,
 }
 
 struct Inner {
@@ -378,6 +382,7 @@ impl Room {
                 outgoing: HashMap::new(),
                 offer_hits: HashMap::new(),
                 update: Update::default(),
+                skip_version: cfg.skip_version,
             }),
             tx,
             shutdown: Mutex::new(None),
@@ -418,6 +423,7 @@ impl Room {
                     .collect(),
                 device_id: st.device_id.clone(),
                 nearby: Some(st.nearby),
+                skip_version: st.skip_version.clone(),
             }
         };
         if let Ok(s) = serde_json::to_string_pretty(&cfg) {

@@ -16,7 +16,7 @@ fn home() -> PathBuf {
 async fn main() {
     let config_dir = arg("--config-dir").map(PathBuf::from).unwrap_or_else(|| home().join(".sendit"));
     let receive_dir = arg("--dir").map(PathBuf::from).unwrap_or_else(|| home().join("Downloads").join("SendIt"));
-    let hostname = gethostname::gethostname().to_string_lossy().into_owned();
+    let hostname = arg("--name").unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
 
     let hooks = Hooks {
         on_event: Some(std::sync::Arc::new(|e| match e {
