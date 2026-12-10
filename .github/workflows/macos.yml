@@ -1,0 +1,50 @@
+# Builds SendIt.dmg (universal: Apple silicon + Intel) on a macOS runner and attaches it to the release.
+# Run it from the Actions tab (Run workflow), or push a tag like v1.1.0.
+name: macOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      attach_to_release:
+        description: 'Attach the dmg to the release for this version (must already exist)'
+        type: boolean
+        default: true
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: 'aarch64-apple-darwin,x86_64-apple-darwin' }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      - run: npm ci
+      - name: Build the dmg
+        env:
+          APPLE_SIGNING_IDENTITY: '-'   # ad-hoc signature: runs after "Open anyway", no Apple developer account needed
+        run: npx tauri build --target universal-apple-darwin --bundles dmg
+      - name: Name it
+        id: name
+        run: |
+          v=$(node -p "require('./package.json').version")
+          mkdir -p out
+          cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg "out/SendIt-$v-macos-universal.dmg"
+          cp "out/SendIt-$v-macos-universal.dmg" out/SendIt.dmg
+          (cd out && shasum -a 256 "SendIt-$v-macos-universal.dmg" > SHA256SUMS.txt)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SendIt-macos
+          path: out/*
+      - name: Attach to the release
+        if: github.event_name == 'push' || inputs.attach_to_release
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release upload "v${{ steps.name.outputs.version }}" out/SendIt.dmg out/SHA256SUMS.txt --clobber

@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-Delegated: Rust. A Tauri 2 shell (Windows NSIS installer, tray, notifications, native pickers) around an axum HTTP server in the same process; the UI is plain static HTML/CSS/JS embedded in the binary and served to any browser on the same Wi-Fi. Four user-selectable themes.
+Delegated: Rust. A Tauri 2 shell (Windows exe and NSIS installer, macOS dmg built in CI, tray, notifications, native pickers) around an axum HTTP server in the same process; the UI is plain static HTML/CSS/JS embedded in the binary and served to any browser on the same Wi-Fi. Two user-selectable themes (waybill, plain), each in light and dark. Nearby devices use the LocalSend v2 protocol (UDP multicast discovery plus HTTP), so SendIt and LocalSend apps can exchange files; every incoming transfer needs the host's Accept.
 
 ## Users
 
