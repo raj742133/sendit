@@ -97,7 +97,7 @@ impl Room {
         json!({
             "state": if u.state.is_empty() { "idle" } else { &u.state }, "current": current(), "latest": u.latest, "notes": u.notes, "page": u.page,
             "size": u.size, "done": u.done, "error": u.error, "restarting": u.restarting,
-            "canInstall": self.0.hooks.pick.is_some() && asset_name().is_some(),
+            "canInstall": self.0.hooks.pick.is_some() && asset_name().is_some() && !u.asset.is_empty(),
         })
     }
 

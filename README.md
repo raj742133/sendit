@@ -7,13 +7,12 @@
 **Drag a file onto one laptop. It lands on the other. Same Wi-Fi, no cloud, no account.**
 
 <a href="https://github.com/raj742133/sendit/releases/latest/download/SendIt.exe"><img src="docs/img/download.svg" width="400" alt="Download SendIt.exe for Windows"></a>
-<a href="https://github.com/raj742133/sendit/releases/latest/download/SendIt.dmg"><img src="docs/img/download-mac.svg" width="400" alt="Download SendIt.dmg for macOS"></a>
 <br>
-<sub>Windows 10/11: unsigned, so SmartScreen may ask, <b>More info → Run anyway</b> · macOS 10.15+: ad-hoc signed, so the first time <b>right-click → Open</b></sub>
+<sub>Windows 10/11: unsigned, so SmartScreen may ask, <b>More info → Run anyway</b> · <b>macOS:</b> no prebuilt dmg yet, <a href="#macos">build it on a Mac in two commands</a></sub>
 
 ![Rust](https://img.shields.io/badge/Rust-axum%20%2B%20tokio-b7410e?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?logo=tauri&logoColor=white)
-![Platform](https://img.shields.io/badge/app-Windows%20%C2%B7%20macOS-0078d4)
+![Platform](https://img.shields.io/badge/app-Windows%20%C2%B7%20macOS%20(build%20it)-0078d4)
 ![LocalSend](https://img.shields.io/badge/nearby-LocalSend%20v2%20compatible-2a3099)
 ![Guest](https://img.shields.io/badge/guest-any%20browser-2a3099)
 ![Tests](https://img.shields.io/badge/server%20checks-51%20passing-2e7d32)
@@ -28,7 +27,7 @@
 
 ## What it is
 
-SendIt is a small desktop app for Windows and macOS. Run it and two things happen.
+SendIt is a small desktop app for Windows (prebuilt) and macOS (build from source). Run it and two things happen.
 
 **1. Nearby devices, like LocalSend.** Any other device on the same Wi-Fi running SendIt (or [LocalSend](https://github.com/localsend/localsend)) shows up in a **Nearby devices** panel. Drop files or a whole folder on its card, it taps **Accept**, and they transfer directly. No link, no setup.
 
@@ -122,13 +121,21 @@ Under 860 px the two sheets collapse into a **Send / Arrivals** tab switch, with
 <div align="center">
 
 <a href="https://github.com/raj742133/sendit/releases/latest/download/SendIt.exe"><img src="docs/img/download.svg" width="400" alt="Download SendIt.exe for Windows"></a>
-<a href="https://github.com/raj742133/sendit/releases/latest/download/SendIt.dmg"><img src="docs/img/download-mac.svg" width="400" alt="Download SendIt.dmg for macOS"></a>
 
 </div>
 
-**Windows:** one file, about 5 MB. Double-click it and it runs. Allow it through the firewall on private networks if Windows asks. It is not code-signed, so SmartScreen may say "unknown publisher": choose **More info**, then **Run anyway**.
+**Windows:** one file, about 5 MB. Double-click it and it runs. Allow it through the firewall on private networks if Windows asks. It is not code-signed, so SmartScreen may say "unknown publisher": choose **More info**, then **Run anyway**. Next time, the app tells you when a newer version is out and can update itself.
 
-**macOS (10.15 or newer, Apple silicon and Intel):** open the dmg and drag SendIt to Applications. The app is ad-hoc signed, not notarized (that needs a paid Apple developer account), so the first launch needs **right-click → Open → Open**, or **System Settings → Privacy & Security → Open Anyway**. The dmg is built by GitHub Actions on a macOS runner (`.github/workflows/macos.yml`); I could not test it on a Mac, so please open an issue if something is off.
+<a id="macos"></a>
+
+**macOS (10.15 or newer):** there is no prebuilt dmg yet. A dmg cannot be built on Windows, and the GitHub Actions workflow that builds one (`.github/workflows/macos.yml`) is ready but could not run: GitHub refused to start the job because the account has a billing issue. Once that is sorted, run it from the Actions tab (or push a tag) and it attaches `SendIt.dmg` to the release. Until then, on a Mac with [Rust](https://rustup.rs) and Node installed:
+
+```bash
+git clone https://github.com/raj742133/sendit && cd sendit && npm ci
+npx tauri build --target universal-apple-darwin --bundles dmg   # dmg ends up in src-tauri/target/universal-apple-darwin/release/bundle/dmg/
+```
+
+It is ad-hoc signed, not notarized, so the first launch needs right-click, Open. None of the macOS side has been run on a Mac yet. If you build one, `node scripts/archive-build.mjs macos path/to/SendIt.dmg` files it under `builds/macos/`.
 
 **Older versions:** every build is kept in [`builds/`](builds/README.md), sorted by platform and version (`builds/windows/v1.0.0/`, `builds/windows/v1.1.0/`, and `builds/macos/` for Mac builds), each with a SHA-256 checksum.
 
