@@ -95,21 +95,16 @@ The first visit follows your system's light or dark preference (Waybill or Carbo
 
 Under 860 px the two sheets collapse into a **Send / Arrivals** tab switch, with an unread badge on Arrivals.
 
-## Install
+## Download
 
-You need Windows 10 or 11 on the host. The other laptop only needs a browser.
+**[Download SendIt.exe](https://github.com/raj742133/sendit/releases/latest/download/SendIt.exe)** (about 5 MB, one file, no setup). Double-click it and it runs. Allow it through the firewall on private networks if Windows asks.
 
-1. Get `SendIt.exe` (see [Build](#build-from-source)) into this folder's `dist\` directory.
-2. Double-click **`Install.cmd`** and approve the Windows prompt. It will:
-   - copy SendIt to `C:\Program Files\SendIt`
-   - add a Start menu shortcut and an entry in Settings, Apps
-   - add a Windows Firewall rule that allows inbound connections **from your local subnet only**
-   - start SendIt
-3. Remove it any time with **`Uninstall.cmd`** or from Settings, Apps. Your received files stay where they are.
+The other laptop only needs a browser. Windows 10 or 11 is needed on the host.
 
-Or skip installing: run `dist\SendIt.exe` directly. Windows may ask whether to allow it through the firewall; allow it on private networks.
+> The file is not code-signed, so SmartScreen may say "unknown publisher". Choose **More info**, then **Run anyway**. Checksums are on the [release page](https://github.com/raj742133/sendit/releases/latest).
 
-> The build is not code-signed, so SmartScreen may say "unknown publisher". Choose **More info**, then **Run anyway**.
+### Optional: install it properly
+Put `SendIt.exe` in a `dist\` folder next to `Install.cmd` (from this repo) and double-click **`Install.cmd`**. It copies the app to `C:\Program Files\SendIt`, adds a Start menu shortcut and a Settings, Apps entry, and adds a firewall rule that allows inbound connections **from your local subnet only**. Remove it with **`Uninstall.cmd`** or from Settings, Apps; your received files stay where they are.
 
 ## Use it
 
@@ -173,7 +168,7 @@ cargo build --manifest-path src-tauri/Cargo.toml --bin sendit-cli
 node scripts/e2e.mjs                               # 28 end-to-end checks
 ```
 
-Copy the built `SendIt.exe` into `dist\` and run `Install.cmd`.
+Copy the built `SendIt.exe` into `dist\` if you want to use `Install.cmd`.
 
 `npx tauri build --bundles nsis` also produces a conventional NSIS installer (with the firewall hooks in `src-tauri/installer-hooks.nsh`). It downloads the NSIS toolchain from GitHub on first run, which some antivirus products block, which is why `Install.cmd` exists.
 
