@@ -1,0 +1,1 @@
+e8348067b1eb033934e4cc00e978aee67bfc5c2e8ed1d1be68d18dfa030e4460 *SendIt-1.5.0-windows-x64.exe
