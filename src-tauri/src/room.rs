@@ -32,6 +32,7 @@ use crate::zip::{write_zip, zip_fits, Entry};
 mod history;
 mod nearby;
 mod tls;
+mod trust;
 mod update;
 mod watch;
 use nearby::{Offer, Outgoing, Peer};
@@ -130,6 +131,8 @@ struct Config {
     share_nearby: bool,
     #[serde(default)]
     watch: Option<watch::WatchCfg>,
+    #[serde(default)]
+    trusted: Vec<trust::Trusted>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -211,6 +214,9 @@ struct State_ {
     resuming: HashSet<String>,
     share_nearby: bool,
     watch: Option<watch::WatchCfg>,
+    trusted: Vec<trust::Trusted>,
+    auth_seen: HashMap<String, Instant>,
+    my_code: String,
 }
 
 struct Inner {
@@ -226,6 +232,7 @@ struct Inner {
     http: reqwest::Client,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     history: Mutex<Vec<history::Entry>>,
+    pair: ed25519_dalek::SigningKey,
 }
 
 #[derive(Clone)]
@@ -407,6 +414,8 @@ impl Room {
     pub fn new(o: RoomOptions) -> std::io::Result<Room> {
         std::fs::create_dir_all(&o.config_dir)?;
         let hist = history::load(&o.config_dir);
+        let pair = trust::load_key(&o.config_dir);
+        let my_code = trust::code_of(&URL_SAFE_NO_PAD.encode(pair.verifying_key().as_bytes()));
         let outgoing = o.config_dir.join("outgoing");
         std::fs::create_dir_all(&outgoing)?;
         let cfg_path = o.config_dir.join("config.json");
@@ -467,6 +476,9 @@ impl Room {
                 resuming: HashSet::new(),
                 share_nearby: cfg.share_nearby,
                 watch: cfg.watch,
+                trusted: cfg.trusted,
+                auth_seen: HashMap::new(),
+                my_code,
             }),
             tx,
             shutdown: Mutex::new(None),
@@ -476,6 +488,7 @@ impl Room {
             http: reqwest::Client::builder().use_native_tls().danger_accept_invalid_certs(true).connect_timeout(Duration::from_secs(5)).build().map_err(std::io::Error::other)?,
             tasks: Mutex::new(Vec::new()),
             history: Mutex::new(hist),
+            pair,
         }));
         room.save();
         Ok(room)
@@ -514,6 +527,7 @@ impl Room {
                 pin: st.pin.clone(),
                 share_nearby: st.share_nearby,
                 watch: st.watch.clone(),
+                trusted: st.trusted.clone(),
             }
         };
         if let Ok(s) = serde_json::to_string_pretty(&cfg) {
@@ -758,7 +772,8 @@ impl Room {
 
 // ---- HTTP entry point -----------------------------------------------------
 
-async fn handle_tls(State(room): State<Room>, ConnectInfo(addr): ConnectInfo<tls::RemoteAddr>, req: Request<Body>) -> Response<Body> {
+async fn handle_tls(State(room): State<Room>, ConnectInfo(addr): ConnectInfo<tls::RemoteAddr>, mut req: Request<Body>) -> Response<Body> {
+    req.extensions_mut().insert(tls::ViaTls);
     handle(State(room), ConnectInfo(addr.0), req).await
 }
 

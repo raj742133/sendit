@@ -834,6 +834,7 @@ function buildPeer(p) {
       h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-act': 'files' }, icon('up'), 'Send files'),
       h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'folder' }, icon('folder'), 'Folder'),
       h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'text' }, icon('note'), 'Text'),
+      h('button', { class: 'btn btn--sm btn--bare peer__trust', type: 'button', 'data-act': 'trust', hidden: true }),
       h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'clip', title: 'Send whatever you last copied' }, icon('note'), 'Clipboard')),
     h('form', { class: 'peer__text', hidden: true },
       h('textarea', { rows: '3', maxlength: '20000', placeholder: 'Type or paste a message', 'aria-label': 'Message to send' }),
@@ -886,12 +887,23 @@ function buildPeer(p) {
     }
     if (r && r.ok) toast('Clipboard sent.'); else toast('Nothing to send, or the device is gone. Copy something first.');
   });
+  li.querySelector('[data-act=trust]').addEventListener('click', async () => {
+    const on = li.dataset.trusted !== '1';
+    if (on && !confirm(`Trust ${li.querySelector('.peer__name').textContent}?\n\nOnly do this if that device shows the code ${li.dataset.code} under "Your code". A trusted device can send you files without asking you.`)) return;
+    const r = await api(`host/peers/${li.dataset.id}/trust`, { method: 'POST', body: JSON.stringify({ on }) }).catch(() => null);
+    if (!r || !r.ok) toast('Could not change that. Is the device still there?');
+  });
   li.querySelector('[data-act=files]').addEventListener('click', () => pickForPeer(li.dataset.id, 'files'));
   li.querySelector('[data-act=folder]').addEventListener('click', () => pickForPeer(li.dataset.id, 'folder'));
   return li;
 }
 
 function updatePeer(li, p, send) {
+  const tb = li.querySelector('[data-act=trust]');
+  li.dataset.code = p.code || '';
+  li.dataset.trusted = p.trusted ? '1' : '0';
+  tb.hidden = !p.code || !state.me.host;
+  tb.textContent = p.trusted ? 'Trusted \u2713 Stop' : `Trust (${p.code})`;
   li.querySelector('.peer__name').textContent = p.name;
   li.querySelector('.peer__sub').textContent = `${p.ip ? `${p.ip} · ` : ''}${p.secure ? 'encrypted' : 'not encrypted'}`;
   li.title = `${p.name}${p.model ? ` (${p.model})` : ''}${p.ip ? ` · ${p.ip}` : ''}`;
@@ -1010,6 +1022,15 @@ function renderNearby(s) {
   $('nb-toggle').checked = nb.on;
   peers = nb.peers;
   renderWatch(nb);
+  const tr = $('nb-trust');
+  tr.hidden = !state.me.host || !nb.code;
+  $('nb-code').textContent = nb.code || '';
+  const tl = $('nb-trusted');
+  tl.replaceChildren(...(nb.trusted.length ? [document.createTextNode('Trusted: ')] : []), ...nb.trusted.flatMap((t, i) => [
+    ...(i ? [document.createTextNode(', ')] : []),
+    document.createTextNode(`${t.name} (${t.code}) `),
+    h('button', { class: 'trusted__x', type: 'button', 'aria-label': `Stop trusting ${t.name}`, title: 'Stop trusting', onclick: () => api('host/trust/forget', { method: 'POST', body: JSON.stringify({ pk: t.pk }) }).catch(() => {}) }, '\u00d7'),
+  ]));
   if (host && document.activeElement !== $('nb-pin')) $('nb-pin').value = nb.pin || '';
   const latest = new Map();
   for (const sd of nb.sends) if (!latest.has(sd.peer)) latest.set(sd.peer, sd);

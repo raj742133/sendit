@@ -675,3 +675,8 @@ input, textarea { caret-color: var(--alert); }
 .watchline[hidden] { display: none; }
 .watchline select { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--rule); background: var(--field-bg); color: var(--fg); max-width: 220px; }
 .watchline__dir { color: var(--fg-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; direction: rtl; text-align: left; }
+
+.code { font-variant-numeric: tabular-nums; letter-spacing: 0.06em; }
+.peer__trust[hidden] { display: none; }
+.trusted__x { background: none; border: 0; color: var(--fg-2); cursor: pointer; font: inherit; padding: 0 2px; }
+.trusted__x:hover { color: var(--alert); }

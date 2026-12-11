@@ -143,6 +143,11 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <label class="shareline" title="Off by default. When on, phones and laptops you approved on your private link see the nearby devices (names only) and can send to them through this PC. The receiving device still has to accept, and sees who it came from.">
       <input id="nb-share" type="checkbox"><span>Let approved devices on my link send to these devices</span>
     </label>
+    <div id="nb-trust" class="watchline" hidden>
+      <span class="label" title="Another SendIt can be trusted: files from it are accepted without asking. Compare this code with the one it shows before you trust it.">Your code</span>
+      <b id="nb-code" class="code"></b>
+      <span id="nb-trusted" class="watchline__dir"></span>
+    </div>
     <div id="nb-watch" class="watchline" hidden>
       <span class="label" title="New files that appear in this folder are sent to the chosen device by themselves. Files already there are left alone.">Auto-send</span>
       <select id="w-peer" aria-label="Send new files to"></select>

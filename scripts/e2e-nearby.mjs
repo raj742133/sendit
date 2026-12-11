@@ -5,6 +5,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -303,6 +304,34 @@ try {
   assert.equal((await A.snap()).nearby.watch, null); ok('auto-send can be stopped');
   await fetch(A.api('host/history'), { method: 'DELETE', headers: A.H() });
   assert.equal((await (await fetch(A.api('host/history'), { headers: A.H() })).json()).entries.length, 0); ok('history can be cleared');
+
+  // trusted devices: B trusts A, so A's files arrive without a prompt (and without the PIN)
+  const sa = await A.snap(), sbn = await B.snap();
+  const bAsSeenByA = sa.nearby.peers.find((p) => p.name === 'test-b');
+  assert.ok(/^[0-9A-F]{4}-[0-9A-F]{4}$/.test(sbn.nearby.code) && bAsSeenByA.code === sbn.nearby.code && !bAsSeenByA.trusted); ok('each SendIt shows a short code, and the other one sees the same code');
+  const aAsSeenByB = sbn.nearby.peers.find((p) => p.name === 'test-a');
+  r = await fetch(B.api(`host/peers/${aAsSeenByB.id}/trust`), { method: 'POST', headers: B.H(), body: JSON.stringify({ on: true }) });
+  assert.equal(r.status, 200); assert.equal((await B.snap()).nearby.trusted[0].code, sa.nearby.code); ok('B can trust A');
+  const tf = path.join(tmp, 'trusted.txt'); fs.writeFileSync(tf, 'no prompt please');
+  await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: '7777' }) });
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/send-paths`), { method: 'POST', headers: A.H(), body: JSON.stringify({ paths: [tf] }) });
+  assert.equal(r.status, 200);
+  await until(() => fs.existsSync(path.join(B.recv, 'trusted.txt')), 'trusted file arrives', 20000);
+  assert.equal(fs.readFileSync(path.join(B.recv, 'trusted.txt'), 'utf8'), 'no prompt please'); ok('a trusted device sends with no prompt and no PIN');
+  assert.equal((await B.snap()).nearby.offers.length, 0); ok('nothing was left waiting for approval');
+  // someone who only copied the headers cannot pose as A
+  const lsInfoB = await (await fetch(`${B.origin}/api/localsend/v2/info`)).json();
+  const forged = await new Promise((resolve) => {
+    const rq = https.request({ host: '127.0.0.1', port: lsInfoB.port, path: '/api/localsend/v2/prepare-upload', method: 'POST', rejectUnauthorized: false, headers: { 'content-type': 'application/json', 'x-sendit-auth': `v1.${'A'.repeat(43)}.${Date.now()}.${'B'.repeat(86)}` } }, (res) => { res.resume(); resolve(res.statusCode); });
+    rq.end(JSON.stringify({ info: { alias: 'evil', fingerprint: 'x' }, files: { a: { id: 'a', fileName: 'a', size: 1 } } }));
+  });
+  assert.equal(forged, 401); ok('a forged signature is treated as a stranger (PIN needed)');
+  r = await fetch(B.api(`host/peers/${aAsSeenByB.id}/trust`), { method: 'POST', headers: B.H(), body: JSON.stringify({ on: false }) });
+  assert.equal((await B.snap()).nearby.trusted.length, 0); ok('trust can be withdrawn');
+  fs.writeFileSync(tf, 'again');
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/send-paths`), { method: 'POST', headers: A.H(), body: JSON.stringify({ paths: [tf] }) });
+  await until(async () => (await A.snap()).nearby.sends.find((x) => x.state === 'pin'), 'untrusted send needs the PIN again'); ok('after that the PIN is needed again');
+  await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: '' }) });
 
   // switching off
   await fetch(B.api('host/nearby'), { method: 'POST', headers: B.H(), body: JSON.stringify({ on: false }) });

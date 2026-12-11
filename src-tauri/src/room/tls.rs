@@ -187,3 +187,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Marks a request that arrived over the encrypted listener.
+#[derive(Clone, Copy)]
+pub(super) struct ViaTls;

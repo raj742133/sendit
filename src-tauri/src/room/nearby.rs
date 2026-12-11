@@ -38,6 +38,8 @@ pub(super) struct Peer {
     ip: IpAddr,
     port: u16,
     https: bool,
+    /// Signing key it announced (SendIt only); empty for other apps.
+    pk: String,
     seen: Instant,
 }
 
@@ -155,6 +157,7 @@ impl Room {
         json!({
             "alias": self.0.host_name, "version": "2.0", "deviceModel": "SendIt", "deviceType": "desktop",
             "fingerprint": st.device_id, "port": if secure { st.tls_port } else { st.port }, "protocol": if secure { "https" } else { "http" }, "download": false,
+            "sendit": { "pk": self.my_pk() },
         })
     }
 
@@ -256,6 +259,7 @@ impl Room {
             ip,
             port,
             https: v["protocol"].as_str() == Some("https"),
+            pk: v["sendit"]["pk"].as_str().filter(|k| trust::valid_pk(k)).unwrap_or("").to_string(),
             seen: Instant::now(),
         })
     }
@@ -319,7 +323,8 @@ impl Room {
         peers.sort_by(|a, b| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()));
         let peers: Vec<Value> = peers
             .iter()
-            .map(|p| json!({ "id": p.pid, "name": p.alias, "type": p.device_type, "model": p.model, "ip": p.ip.to_string(), "secure": p.https }))
+            .map(|p| json!({ "id": p.pid, "name": p.alias, "type": p.device_type, "model": p.model, "ip": p.ip.to_string(), "secure": p.https,
+                "code": if p.https && !p.pk.is_empty() { trust::code_of(&p.pk) } else { String::new() }, "trusted": !p.pk.is_empty() && st.trusted.iter().any(|t| t.pk == p.pk) }))
             .collect();
         let mut offers: Vec<&Offer> = st.offers.values().filter(|o| o.decide.is_some()).collect();
         offers.sort_by_key(|o| o.expires_ms);
@@ -346,7 +351,8 @@ impl Room {
             })
             .collect();
         let watch = st.watch.as_ref().map(|w| json!({ "dir": w.dir, "name": w.name, "peer": w.peer }));
-        json!({ "on": st.nearby, "peers": peers, "offers": offers, "sends": sends, "pin": st.pin, "watch": watch })
+        json!({ "on": st.nearby, "peers": peers, "offers": offers, "sends": sends, "pin": st.pin, "watch": watch, "code": st.my_code,
+            "trusted": st.trusted.iter().map(|t| json!({ "pk": t.pk, "name": t.name, "code": trust::code_of(&t.pk) })).collect::<Vec<_>>() })
     }
 }
 
@@ -373,10 +379,17 @@ impl Room {
                 json_resp(StatusCode::OK, self.my_info())
             }
             ("POST", "prepare-upload") => {
-                if let Some(refusal) = self.check_pin(addr.ip(), q.get("pin").map(String::as_str).unwrap_or("")) {
-                    return refusal;
+                let tls = req.extensions().get::<tls::ViaTls>().is_some();
+                let headers = req.headers().clone();
+                let Ok(bytes) = axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024).await else { return err(StatusCode::BAD_REQUEST, "bad-json") };
+                // A trusted device proves who it is, so it skips the PIN and the accept step.
+                let trusted = self.verify_auth(&headers, &bytes, tls);
+                if trusted.is_none() {
+                    if let Some(refusal) = self.check_pin(addr.ip(), q.get("pin").map(String::as_str).unwrap_or("")) {
+                        return refusal;
+                    }
                 }
-                self.prepare_upload(addr.ip(), req.into_body()).await
+                self.prepare_upload(addr.ip(), bytes, trusted).await
             }
             ("POST", "upload") => self.peer_upload(addr.ip(), &q, req.into_body()).await,
             ("POST", "cancel") => {
@@ -417,11 +430,8 @@ impl Room {
         Some(err(StatusCode::UNAUTHORIZED, "pin-required"))
     }
 
-    async fn prepare_upload(&self, ip: IpAddr, body: Body) -> Response<Body> {
-        let v = match read_json(body, 2 * 1024 * 1024).await {
-            Ok(v) => v,
-            Err(c) => return err(c, "bad-json"),
-        };
+    async fn prepare_upload(&self, ip: IpAddr, body: bytes::Bytes, trusted: Option<String>) -> Response<Body> {
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else { return err(StatusCode::BAD_REQUEST, "bad-json") };
         let Some(files_in) = v["files"].as_object().filter(|m| !m.is_empty() && m.len() <= MAX_FILES) else {
             return err(StatusCode::BAD_REQUEST, "bad-files");
         };
@@ -463,6 +473,15 @@ impl Room {
                 sid.clone(),
                 Offer { id: sid.clone(), from_ip: ip, from_fp, alias: alias.clone(), device_type, files, accepted: false, decide: Some(tx), created: now, expires_ms: now_ms() + OFFER_WAIT.as_millis() as u64 },
             );
+        }
+        if trusted.is_some() {
+            let tx = self.st().offers.get_mut(&sid).and_then(|o| {
+                o.accepted = true;
+                o.decide.take()
+            });
+            if let Some(tx) = tx {
+                let _ = tx.send(true);
+            }
         }
         let (count, bytes) = {
             let st = self.st();
@@ -770,7 +789,12 @@ impl Room {
             Some(p) => format!("?{}", form_urlencoded::Serializer::new(String::new()).append_pair("pin", p).finish()),
             None => String::new(),
         };
-        let req = client.post(format!("{}/api/localsend/v2/prepare-upload{q}", peer.base())).timeout(Duration::from_secs(90)).json(&body).send();
+        let raw = serde_json::to_vec(&body).unwrap_or_default();
+        let mut rb = client.post(format!("{}/api/localsend/v2/prepare-upload{q}", peer.base())).timeout(Duration::from_secs(90)).header("content-type", "application/json");
+        if peer.https && !peer.pk.is_empty() {
+            rb = rb.header("x-sendit-auth", self.sign_auth(&peer.pk, &raw));
+        }
+        let req = rb.body(raw).send();
         let resp = tokio::select! {
             r = req => r,
             _ = stop_n.notified() => return Err((StatusCode::GONE, "cancelled")),
@@ -1148,6 +1172,22 @@ impl Room {
                 self.history_resend(id, &pid).await
             }
             ("POST", ["watch"]) => self.host_watch(body).await,
+            ("POST", ["peers", pid, "trust"]) if wellformed_id(pid) => {
+                let v = read_json(body, 256).await.unwrap_or_default();
+                let on = v["on"].as_bool().unwrap_or(true);
+                let Some(pk) = self.find_peer(pid).map(|p| (p.pk, p.alias, p.https)) else { return err(StatusCode::NOT_FOUND, "peer-gone") };
+                if pk.0.is_empty() || !pk.2 {
+                    return err(StatusCode::CONFLICT, "not-sendit");
+                }
+                self.set_trust(&pk.0, &pk.1, on);
+                json_resp(StatusCode::OK, json!({ "trusted": on }))
+            }
+            ("POST", ["trust", "forget"]) => {
+                let v = read_json(body, 512).await.unwrap_or_default();
+                let pk = v["pk"].as_str().unwrap_or("").to_string();
+                self.set_trust(&pk, "", false);
+                json_resp(StatusCode::OK, json!({ "ok": true }))
+            }
             ("POST", ["peers", pid, "send-clipboard"]) if wellformed_id(pid) => {
                 if self.find_peer(pid).is_none() {
                     return err(StatusCode::NOT_FOUND, "peer-gone");
