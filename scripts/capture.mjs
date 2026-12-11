@@ -73,10 +73,10 @@ let id = 0; const pending = new Map();
 ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && pending.has(d.id)) { pending.get(d.id)(d); pending.delete(d.id); } };
 const cdp = (method, params = {}) => new Promise((res, rej) => { const n = ++id; pending.set(n, (d) => (d.error ? rej(new Error(d.error.message)) : res(d.result))); ws.send(JSON.stringify({ id: n, method, params })); });
 const ev = async (expr) => (await cdp('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })).result.value;
-const shot = async (file, clip) => fs.writeFileSync(file, Buffer.from((await cdp('Page.captureScreenshot', { format: 'png', ...(clip ? { clip: { ...clip, scale: 1 } } : {}) })).data, 'base64'));
+const shot = async (file, clip) => fs.writeFileSync(file, Buffer.from((await cdp('Page.captureScreenshot', { format: 'png', ...(clip ? { captureBeyondViewport: true, clip: { ...clip, scale: 1 } } : {}) })).data, 'base64'));
 const view = (w, h, mobile = false) => cdp('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: mobile ? 2 : 1.5, mobile });
 const go = async (url) => { await cdp('Page.navigate', { url }); await sleep(1200); };
-const tidy = () => ev(`(() => { for (const e of document.querySelectorAll('.dev .nm, .dev span')) if (e.textContent.trim().toLowerCase() === ${JSON.stringify(os.hostname().toLowerCase())}) e.textContent = 'Studio-PC'; const g = document.getElementById('gb-host'); if (g) g.textContent = 'Studio-PC'; for (const id of ['join-title', 'join-host', 'wait-host']) { const e = document.getElementById(id); if (e) e.textContent = e.textContent.replace(new RegExp(${JSON.stringify(os.hostname())}, 'ig'), 'Studio-PC'); } for (const e of document.querySelectorAll('.peer__name, .slip__txt b, .peer__msg')) e.textContent = e.textContent.replace(new RegExp(${JSON.stringify(os.hostname())}, 'ig'), "Dana's MacBook"); for (const e of document.querySelectorAll('.peer__sub')) e.textContent = '192.168.1.24'; const f = document.getElementById('folder-path'); if (f) f.textContent = 'C:/Users/you/Downloads/SendIt'; return 1; })()`);
+const tidy = () => ev(`(() => { for (const e of document.querySelectorAll('.dev .nm, .dev span')) if (e.textContent.trim().toLowerCase() === ${JSON.stringify(os.hostname().toLowerCase())}) e.textContent = 'Studio-PC'; const g = document.getElementById('gb-host'); if (g) g.textContent = 'Studio-PC'; for (const id of ['join-title', 'join-host', 'wait-host']) { const e = document.getElementById(id); if (e) e.textContent = e.textContent.replace(new RegExp(${JSON.stringify(os.hostname())}, 'ig'), 'Studio-PC'); } for (const e of document.querySelectorAll('.peer__name, .slip__txt b, .peer__msg')) e.textContent = e.textContent.replace(new RegExp(${JSON.stringify(os.hostname())}, 'ig'), "Dana's MacBook"); for (const e of document.querySelectorAll('.peer__sub')) e.textContent = '192.168.1.24 \u00b7 encrypted'; for (const e of document.querySelectorAll('#w-peer option, .hist__txt span, #nb-trusted')) e.textContent = e.textContent.replace(new RegExp(${JSON.stringify(os.hostname())}, 'ig'), "Dana's MacBook"); const f = document.getElementById('folder-path'); if (f) f.textContent = 'C:/Users/you/Downloads/SendIt'; return 1; })()`);
 const setTheme = async (t, m = 'light') => { await ev(`localStorage.setItem('sendit-theme','${t}'); localStorage.setItem('sendit-mode','${m}')`); await go(info.hostUrl); await ev(`document.fonts.ready.then(()=>1)`); await sleep(500); await tidy(); };
 
 await cdp('Page.enable'); await cdp('Runtime.enable');
@@ -123,12 +123,25 @@ await setTheme('waybill', 'light');
 await sleep(4000);
 const peerId = await (async () => { for (let i = 0; i < 30; i++) { const ac = new AbortController(); const r = await fetch(A2('events'), { headers: { cookie: host2 }, signal: ac.signal }); const t = new TextDecoder().decode((await r.body.getReader().read()).value); ac.abort(); const p = JSON.parse(t.match(/data: (.*)$/m)[1]).nearby.peers[0]; if (p) return p.id; await sleep(500); } })();
 if (peerId) {
+  // one finished transfer, so the history panel has something to show
+  fetch(A2(`host/peers/${peerId}/send-text`), { method: 'POST', ...J(host2), body: JSON.stringify({ text: 'Door code for the flat is 4417' }) }).catch(() => {});
+  for (let i = 0; i < 30; i++) {
+    const ac = new AbortController();
+    const r = await fetch(A('events'), { headers: { cookie: hostCookie }, signal: ac.signal });
+    const t = new TextDecoder().decode((await r.body.getReader().read()).value); ac.abort();
+    const o = JSON.parse(t.match(/data: (.*)$/m)[1]).nearby.offers[0];
+    if (o) { await fetch(A(`host/offers/${o.id}/accept`), { method: 'POST', ...J(hostCookie) }); break; }
+    await sleep(500);
+  }
+  await sleep(1500);
+  await ev(`document.getElementById('history').open = true; 1`);
+  await sleep(1500);
   fetch(A2(`host/peers/${peerId}/offer`), { method: 'POST', ...J(host2), body: JSON.stringify({ label: 'Trip photos', files: [{ id: '1', name: 'Trip/IMG_2041.jpg', size: 4200000 }, { id: '2', name: 'Trip/IMG_2042.jpg', size: 3900000 }, { id: '3', name: 'notes.txt', size: 900 }] }) }).catch(() => {});
   await ev(`window.scrollTo(0, 0); 1`); await sleep(1500);
   await tidy();
   for (const [t, m] of [['waybill', 'light'], ['plain', 'dark']]) {
-    await setTheme(t, m); await sleep(1400); await tidy();
-    const nb = await ev(`(() => { const a = document.getElementById('offers').getBoundingClientRect(), b = document.getElementById('nearby').getBoundingClientRect(); return {x: 0, y: Math.max(0, a.y - 20), width: 1280, height: b.bottom - a.y + 40}; })()`);
+    await setTheme(t, m); await sleep(1400); await ev(`document.getElementById('history').open = true; 1`); await sleep(1800); await tidy();
+    const nb = await ev(`(() => { const a = document.getElementById('offers').getBoundingClientRect(), b = document.getElementById('history').getBoundingClientRect(); return {x: 0, y: Math.max(0, a.y - 20), width: 1280, height: b.bottom - a.y + 40}; })()`);
     await shot(path.join(out, `nearby-${t}-${m}.png`), nb);
   }
 }

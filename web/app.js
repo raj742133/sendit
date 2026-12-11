@@ -834,7 +834,7 @@ function buildPeer(p) {
       h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-act': 'files' }, icon('up'), 'Send files'),
       h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'folder' }, icon('folder'), 'Folder'),
       h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'text' }, icon('note'), 'Text'),
-      h('button', { class: 'btn btn--sm btn--bare peer__trust', type: 'button', 'data-act': 'trust', hidden: true }),
+      h('button', { class: 'btn btn--sm peer__trust', type: 'button', 'data-act': 'trust', hidden: true }),
       h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'clip', title: 'Send whatever you last copied' }, icon('note'), 'Clipboard')),
     h('form', { class: 'peer__text', hidden: true },
       h('textarea', { rows: '3', maxlength: '20000', placeholder: 'Type or paste a message', 'aria-label': 'Message to send' }),
