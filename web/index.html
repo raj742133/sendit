@@ -143,6 +143,13 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <label class="shareline" title="Off by default. When on, phones and laptops you approved on your private link see the nearby devices (names only) and can send to them through this PC. The receiving device still has to accept, and sees who it came from.">
       <input id="nb-share" type="checkbox"><span>Let approved devices on my link send to these devices</span>
     </label>
+    <div id="nb-watch" class="watchline" hidden>
+      <span class="label" title="New files that appear in this folder are sent to the chosen device by themselves. Files already there are left alone.">Auto-send</span>
+      <select id="w-peer" aria-label="Send new files to"></select>
+      <button id="w-pick" class="btn btn--sm" type="button">Choose folder</button>
+      <span id="w-dir" class="watchline__dir"></span>
+      <button id="w-off" class="btn btn--sm btn--bare" type="button" hidden>Stop</button>
+    </div>
     <div id="nb-radar" class="radar">
       <div class="radar__rings" aria-hidden="true"><i></i><i></i><i></i><span class="radar__dot"></span></div>
       <p class="radar__txt"><b>Looking for devices on this network…</b><span>Open SendIt or LocalSend on another device on the same Wi-Fi and it shows up here.</span></p>
@@ -151,6 +158,15 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <input id="peer-file-input" type="file" multiple hidden>
     <input id="peer-folder-input" type="file" webkitdirectory hidden>
   </section>
+
+  <details id="history" class="history" hidden>
+    <summary><span class="label">History</span> <span class="history__hint">what you sent to and got from nearby devices</span></summary>
+    <div class="history__bar">
+      <input id="hist-q" type="search" placeholder="Search by name or device" aria-label="Search history" autocomplete="off">
+      <button id="hist-clear" class="btn btn--sm btn--bare" type="button">Clear history</button>
+    </div>
+    <ul id="hist-list" class="hist"></ul>
+  </details>
 
   <div class="tabs" role="tablist" aria-label="Sheets">
     <button class="tab" role="tab" id="tab-send" aria-selected="true" aria-controls="sheet-send" data-tab="send">Send</button>

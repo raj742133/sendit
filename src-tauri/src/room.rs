@@ -29,9 +29,11 @@ use tokio_util::io::ReaderStream;
 use crate::util::{self, content_disposition, lan_addresses, safe_rel_path, safe_segment, unique_name};
 use crate::zip::{write_zip, zip_fits, Entry};
 
+mod history;
 mod nearby;
 mod tls;
 mod update;
+mod watch;
 use nearby::{Offer, Outgoing, Peer};
 use update::Update;
 
@@ -126,6 +128,8 @@ struct Config {
     /// Let approved phones and laptops on the private link see nearby devices and send to them through this PC.
     #[serde(default)]
     share_nearby: bool,
+    #[serde(default)]
+    watch: Option<watch::WatchCfg>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -206,6 +210,7 @@ struct State_ {
     /// Resumable uploads currently being written, so two requests never append to one partial file.
     resuming: HashSet<String>,
     share_nearby: bool,
+    watch: Option<watch::WatchCfg>,
 }
 
 struct Inner {
@@ -220,6 +225,7 @@ struct Inner {
     identity: Option<tls::Identity>,
     http: reqwest::Client,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    history: Mutex<Vec<history::Entry>>,
 }
 
 #[derive(Clone)]
@@ -400,6 +406,7 @@ impl Drop for SseGuard {
 impl Room {
     pub fn new(o: RoomOptions) -> std::io::Result<Room> {
         std::fs::create_dir_all(&o.config_dir)?;
+        let hist = history::load(&o.config_dir);
         let outgoing = o.config_dir.join("outgoing");
         std::fs::create_dir_all(&outgoing)?;
         let cfg_path = o.config_dir.join("config.json");
@@ -459,6 +466,7 @@ impl Room {
                 pin_wait: HashMap::new(),
                 resuming: HashSet::new(),
                 share_nearby: cfg.share_nearby,
+                watch: cfg.watch,
             }),
             tx,
             shutdown: Mutex::new(None),
@@ -467,6 +475,7 @@ impl Room {
             // LAN peers use self-signed certificates (that is how LocalSend works), so certificates are not checked for them.
             http: reqwest::Client::builder().use_native_tls().danger_accept_invalid_certs(true).connect_timeout(Duration::from_secs(5)).build().map_err(std::io::Error::other)?,
             tasks: Mutex::new(Vec::new()),
+            history: Mutex::new(hist),
         }));
         room.save();
         Ok(room)
@@ -504,6 +513,7 @@ impl Room {
                 skip_version: st.skip_version.clone(),
                 pin: st.pin.clone(),
                 share_nearby: st.share_nearby,
+                watch: st.watch.clone(),
             }
         };
         if let Ok(s) = serde_json::to_string_pretty(&cfg) {

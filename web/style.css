@@ -651,3 +651,27 @@ input, textarea { caret-color: var(--alert); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
 }
+
+/* history */
+.history { margin: 14px 0 0; border: 1px solid var(--rule); border-radius: 12px; padding: 10px 14px; background: var(--field-bg); }
+.history[hidden] { display: none; }
+.history summary { cursor: pointer; display: flex; align-items: baseline; gap: 10px; list-style: none; }
+.history summary::-webkit-details-marker { display: none; }
+.history__hint { color: var(--fg-2); font-size: 13px; }
+.history__bar { display: flex; gap: 8px; margin: 10px 0 6px; }
+.history__bar input { flex: 1; min-width: 0; font: inherit; padding: 7px 10px; border: 1px solid var(--rule); border-radius: 8px; background: var(--field-bg); color: var(--fg); }
+.hist { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; }
+.hist li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--rule); font-size: 14px; }
+.hist li:first-child { border-top: 0; }
+.hist__dir { width: 18px; text-align: center; color: var(--fg-2); flex: none; }
+.hist__txt { flex: 1; min-width: 0; }
+.hist__txt b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist__txt span { color: var(--fg-2); font-size: 12.5px; }
+.hist select { font: inherit; font-size: 13px; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--rule); background: var(--field-bg); color: var(--fg); }
+.hist__none { color: var(--fg-2); padding: 10px 0; }
+
+/* auto-send folder */
+.watchline { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; font-size: 13.5px; }
+.watchline[hidden] { display: none; }
+.watchline select { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--rule); background: var(--field-bg); color: var(--fg); max-width: 220px; }
+.watchline__dir { color: var(--fg-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; direction: rtl; text-align: left; }

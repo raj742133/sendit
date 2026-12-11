@@ -267,3 +267,12 @@ mod shell_menu_tests {
         }
     }
 }
+
+/// The text currently on the system clipboard, if any (None in a headless session).
+pub fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.trim().is_empty())
+}
+
+pub fn set_clipboard_text(t: &str) -> bool {
+    arboard::Clipboard::new().and_then(|mut c| c.set_text(t.to_string())).is_ok()
+}

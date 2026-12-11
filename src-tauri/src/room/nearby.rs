@@ -17,7 +17,7 @@ const MAX_FILES: usize = 2000;
 const MAX_PEERS: usize = 64;
 const MAX_PENDING_OFFERS: usize = 4;
 
-fn clean(s: &str, max: usize) -> String {
+pub(super) fn clean(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
 }
 
@@ -162,6 +162,9 @@ impl Room {
         let me = self.clone();
         let h = tokio::spawn(async move { me.discovery().await });
         self.0.tasks.lock().unwrap().push(h);
+        let me = self.clone();
+        let w = tokio::spawn(async move { me.watch_loop().await });
+        self.0.tasks.lock().unwrap().push(w);
     }
 
     pub(super) fn stop_nearby(&self) {
@@ -342,7 +345,8 @@ impl Room {
                 })
             })
             .collect();
-        json!({ "on": st.nearby, "peers": peers, "offers": offers, "sends": sends, "pin": st.pin })
+        let watch = st.watch.as_ref().map(|w| json!({ "dir": w.dir, "name": w.name, "peer": w.peer }));
+        json!({ "on": st.nearby, "peers": peers, "offers": offers, "sends": sends, "pin": st.pin, "watch": watch })
     }
 }
 
@@ -535,6 +539,7 @@ impl Room {
         let _ = all_done;
         match res {
             Ok(item) => {
+                self.record_history("received", "file", &item.name, item.size, &item.from_name, item.path.as_deref());
                 self.add_item(item);
                 self.notify();
                 json_resp(StatusCode::OK, json!({}))
@@ -589,6 +594,7 @@ impl Room {
             path: None,
             store: Store::Received,
         };
+        self.record_history("received", "text", &item.name, item.size, &item.from_name, None);
         self.add_item(item);
         self.notify();
         json_resp(StatusCode::OK, json!({}))
@@ -650,6 +656,20 @@ impl Room {
         }
         st.clients.insert(p.fingerprint.clone(), c.clone());
         Some(c)
+    }
+
+    /// (id, name) of a device that is on the network right now.
+    pub(super) fn peer_label(&self, pid: &str) -> Option<(String, String)> {
+        self.find_peer(pid).map(|p| (p.pid, p.alias))
+    }
+
+    /// The id of that device if it is there now: by id, else by name.
+    pub(super) fn peer_now(&self, pid: &str, name: &str) -> Option<String> {
+        if self.find_peer(pid).is_some() {
+            return Some(pid.to_string());
+        }
+        let st = self.st();
+        st.peers.values().find(|p| p.alias == name && p.seen.elapsed() < PEER_TTL * 2).map(|p| p.pid.clone())
     }
 
     fn find_peer(&self, pid: &str) -> Option<Peer> {
@@ -855,6 +875,8 @@ impl Room {
                 Err(_) => return,
             };
             let sent = me.counter(&send_id);
+            let names: Vec<String> = found.iter().map(|f| f.1.clone()).collect();
+            let path_for_log: Vec<PathBuf> = found.iter().map(|f| f.0.clone()).collect();
             for (i, (path, _, size)) in found.into_iter().enumerate() {
                 let Ok(file) = tokio::fs::File::open(&path).await else {
                     me.set_send_state(&send_id, "failed");
@@ -875,6 +897,8 @@ impl Room {
                 if me.post_file(&send_id, &pid, &format!("f{i}"), size, reqwest::Body::wrap_stream(stream)).await.is_err() {
                     return;
                 }
+                let who = me.find_peer(&pid).map(|p| p.alias).unwrap_or_default();
+                me.record_history("sent", "file", &names[i], size, &who, Some(&path_for_log[i]));
             }
         });
     }
@@ -894,7 +918,11 @@ impl Room {
                 Err(_) => return,
             };
             me.counter(&send_id).fetch_add(len, Ordering::Relaxed);
-            let _ = me.post_file(&send_id, &pid, "f0", len, reqwest::Body::from(text)).await;
+            let first: String = text.trim().lines().next().unwrap_or("").chars().take(80).collect();
+            if me.post_file(&send_id, &pid, "f0", len, reqwest::Body::from(text)).await.is_ok() {
+                let who = me.find_peer(&pid).map(|p| p.alias).unwrap_or_default();
+                me.record_history("sent", "text", &first, len, &who, None);
+            }
         });
     }
 
@@ -1103,6 +1131,32 @@ impl Room {
                 }
                 if self.find_peer(pid).is_none() {
                     return err(StatusCode::NOT_FOUND, "peer-gone");
+                }
+                self.spawn_send_text(pid.to_string(), text, None, HOST_ID.to_string(), None);
+                json_resp(StatusCode::OK, json!({ "ok": true }))
+            }
+            ("GET" | "DELETE", ["history"]) | ("POST", ["history", _, "reveal"]) => match self.host_history(m, parts, _q).await {
+                Some(r) => r,
+                None => err(StatusCode::NOT_FOUND, "unknown"),
+            },
+            ("POST", ["history", id, "resend"]) if wellformed_id(id) => {
+                let v = read_json(body, 1024).await.unwrap_or_default();
+                let pid = v["peer"].as_str().unwrap_or("").to_string();
+                if !wellformed_id(&pid) {
+                    return err(StatusCode::BAD_REQUEST, "bad-peer");
+                }
+                self.history_resend(id, &pid).await
+            }
+            ("POST", ["watch"]) => self.host_watch(body).await,
+            ("POST", ["peers", pid, "send-clipboard"]) if wellformed_id(pid) => {
+                if self.find_peer(pid).is_none() {
+                    return err(StatusCode::NOT_FOUND, "peer-gone");
+                }
+                let Some(text) = tokio::task::spawn_blocking(util::clipboard_text).await.ok().flatten() else {
+                    return err(StatusCode::CONFLICT, "clipboard-empty");
+                };
+                if text.len() > MAX_TEXT {
+                    return err(StatusCode::BAD_REQUEST, "bad-text");
                 }
                 self.spawn_send_text(pid.to_string(), text, None, HOST_ID.to_string(), None);
                 json_resp(StatusCode::OK, json!({ "ok": true }))

@@ -833,7 +833,8 @@ function buildPeer(p) {
     h('div', { class: 'peer__btns' },
       h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-act': 'files' }, icon('up'), 'Send files'),
       h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'folder' }, icon('folder'), 'Folder'),
-      h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'text' }, icon('note'), 'Text')),
+      h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'text' }, icon('note'), 'Text'),
+      h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'clip', title: 'Send whatever you last copied' }, icon('note'), 'Clipboard')),
     h('form', { class: 'peer__text', hidden: true },
       h('textarea', { rows: '3', maxlength: '20000', placeholder: 'Type or paste a message', 'aria-label': 'Message to send' }),
       h('div', { class: 'peer__textbtns' },
@@ -874,6 +875,17 @@ function buildPeer(p) {
     const r = await api(`${nbp()}peers/${li.dataset.id}/send-text`, { method: 'POST', body: JSON.stringify({ text }) }).catch(() => null);
     if (r && r.ok) { ta.value = ''; tf.hidden = true; } else toast('Could not send the text. Is the device still there?');
   });
+  li.querySelector('[data-act=clip]').addEventListener('click', async () => {
+    let r = null;
+    if (state && state.me && state.me.host) r = await api(`host/peers/${li.dataset.id}/send-clipboard`, { method: 'POST' }).catch(() => null);
+    else {
+      let text = '';
+      try { text = await navigator.clipboard.readText(); } catch { return toast('Could not read the clipboard. Use Text and paste with Ctrl+V.'); }
+      if (!text.trim()) return toast('The clipboard is empty.');
+      r = await api(`${nbp()}peers/${li.dataset.id}/send-text`, { method: 'POST', body: JSON.stringify({ text }) }).catch(() => null);
+    }
+    if (r && r.ok) toast('Clipboard sent.'); else toast('Nothing to send, or the device is gone. Copy something first.');
+  });
   li.querySelector('[data-act=files]').addEventListener('click', () => pickForPeer(li.dataset.id, 'files'));
   li.querySelector('[data-act=folder]').addEventListener('click', () => pickForPeer(li.dataset.id, 'folder'));
   return li;
@@ -908,7 +920,86 @@ function updatePeer(li, p, send) {
 // Nearby actions go through the host's own routes, or the shared ones when this page is an approved phone.
 const nbp = () => (state && state.me && state.me.host ? 'host/' : 'nearby/');
 
+// ---- history (host only) ---------------------------------------------------
+let histBusy = false;
+let histLast = 0;
+const fmtWhen = (ms) => new Date(ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+async function loadHistory() {
+  const d = $('history');
+  if (!d.open || histBusy || Date.now() - histLast < 1200) return;
+  histBusy = true;
+  try {
+    const r = await api(`host/history?q=${encodeURIComponent($('hist-q').value)}`).then((x) => x.json());
+    histLast = Date.now();
+    const ul = $('hist-list');
+    ul.replaceChildren();
+    if (!r.entries.length) ul.append(h('li', { class: 'hist__none' }, 'Nothing here yet.'));
+    for (const e of r.entries) {
+      const li = h('li', {},
+        h('span', { class: 'hist__dir', title: e.dir === 'sent' ? 'Sent' : 'Received' }, e.dir === 'sent' ? '\u2191' : '\u2193'),
+        h('div', { class: 'hist__txt' }, h('b', { title: e.name }, e.kind === 'text' ? `\u201c${e.name}\u201d` : e.name),
+          h('span', {}, `${e.dir === 'sent' ? 'to' : 'from'} ${e.peer || 'a device'} \u00b7 ${e.kind === 'text' ? 'note' : fmtSize(e.size)} \u00b7 ${fmtWhen(e.at)}`)));
+      if (e.here) {
+        li.append(h('button', { class: 'btn btn--sm btn--bare', type: 'button', onclick: () => api(`host/history/${e.id}/reveal`, { method: 'POST' }).catch(() => {}) }, 'Show'));
+        const sel = h('select', { 'aria-label': 'Send again to', hidden: true });
+        const again = h('button', { class: 'btn btn--sm', type: 'button' }, 'Send again');
+        again.addEventListener('click', () => {
+          sel.replaceChildren(h('option', { value: '' }, 'Send to\u2026'), ...peers.map((p) => h('option', { value: p.id }, p.name)));
+          if (!peers.length) return toast('No nearby device to send to right now.');
+          sel.hidden = !sel.hidden;
+        });
+        sel.addEventListener('change', async () => {
+          if (!sel.value) return;
+          const x = await api(`host/history/${e.id}/resend`, { method: 'POST', body: JSON.stringify({ peer: sel.value }) }).catch(() => null);
+          sel.hidden = true;
+          if (!x || !x.ok) toast('Could not send it again. The file may have moved.');
+        });
+        li.append(again, sel);
+      }
+      ul.append(li);
+    }
+  } catch { /* offline: leave the old list */ } finally { histBusy = false; }
+}
+$('history').addEventListener('toggle', () => { histLast = 0; loadHistory(); });
+$('hist-q').addEventListener('input', () => { histLast = 0; loadHistory(); });
+$('hist-clear').addEventListener('click', async () => { if (confirm('Clear the history of transfers on this PC? Your files are not touched.')) { await api('host/history', { method: 'DELETE' }); histLast = 0; loadHistory(); } });
+
+function renderWatch(nb) {
+  const box = $('nb-watch');
+  box.hidden = !state.me.host;
+  if (box.hidden) return;
+  const sel = $('w-peer');
+  const want = nb.watch ? nb.watch.peer : sel.value;
+  if (document.activeElement !== sel) {
+    const opts = nb.peers.map((p) => h('option', { value: p.id }, p.name));
+    if (nb.watch && !nb.peers.some((p) => p.id === nb.watch.peer)) opts.unshift(h('option', { value: nb.watch.peer }, `${nb.watch.name} (away)`));
+    if (!opts.length) opts.push(h('option', { value: '' }, 'No device nearby'));
+    sel.replaceChildren(...opts);
+    sel.value = want;
+  }
+  $('w-dir').textContent = nb.watch ? `\u2192 ${nb.watch.dir}` : '';
+  $('w-dir').title = nb.watch ? nb.watch.dir : '';
+  $('w-off').hidden = !nb.watch;
+  $('w-pick').textContent = nb.watch ? 'Change folder' : 'Choose folder';
+}
+$('w-pick').addEventListener('click', async () => {
+  const peer = $('w-peer').value;
+  if (!peer) return toast('Pick a nearby device first.');
+  let r = await api('host/watch', { method: 'POST', body: JSON.stringify({ pick: true, peer }) }).catch(() => null);
+  if (r && r.status === 501) {
+    const dir = window.prompt('Folder to watch (full path):');
+    if (!dir) return;
+    r = await api('host/watch', { method: 'POST', body: JSON.stringify({ dir, peer }) }).catch(() => null);
+  }
+  if (r && r.status === 400) toast('That folder cannot be used. It must exist and not be the folder you receive files in.');
+  else if (r && r.ok) toast('New files in that folder will be sent to the device on their own.');
+});
+$('w-peer').addEventListener('change', () => { if (state.nearby && state.nearby.watch) api('host/watch', { method: 'POST', body: JSON.stringify({ peer: $('w-peer').value }) }).catch(() => {}); });
+$('w-off').addEventListener('click', () => api('host/watch', { method: 'POST', body: JSON.stringify({ off: true }) }).catch(() => {}));
+
 function renderNearby(s) {
+  $('history').hidden = !(s.me.host && s.nearby);
+  loadHistory();
   const host = s.me.host;
   const sec = $('nearby');
   sec.hidden = !s.nearby;
@@ -918,6 +1009,7 @@ function renderNearby(s) {
   $('nb-share').checked = !!nb.share;
   $('nb-toggle').checked = nb.on;
   peers = nb.peers;
+  renderWatch(nb);
   if (host && document.activeElement !== $('nb-pin')) $('nb-pin').value = nb.pin || '';
   const latest = new Map();
   for (const sd of nb.sends) if (!latest.has(sd.peer)) latest.set(sd.peer, sd);

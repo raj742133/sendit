@@ -2,7 +2,7 @@
 // other over UDP multicast, one sends files to the other, and the receiver's accept/decline and the
 // protocol's safety rules hold. Needs a network adapter with an IPv4 address (Wi-Fi or Ethernet).
 // Usage: node scripts/e2e-nearby.mjs [path-to-sendit-cli.exe]
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -256,6 +256,53 @@ try {
   const ge = await fetch(B.api('events'), { headers: { cookie: gc }, signal: ac.signal });
   const gs = JSON.parse(new TextDecoder().decode((await ge.body.getReader().read()).value).match(/data: (.*)\n/)[1]); ac.abort();
   assert.ok(gs.items.every((i) => !String(i.from).startsWith('peer:')) && !('nearby' in gs)); ok('guests never see nearby files or the nearby panel');
+
+  // clipboard, history and the auto-send folder (each sends an offer, so wait out the rate limit first)
+  await sleep(62000);
+  await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: '' }) });
+  const setClip = (t) => spawnSync('powershell', ['-NoProfile', '-Command', `Set-Clipboard -Value '${t}'`]);
+  setClip('copied on A 4711');
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/send-clipboard`), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 200);
+  const cl = await until(async () => (await B.snap()).nearby.offers[0], 'clipboard offer');
+  await fetch(B.api(`host/offers/${cl.id}/accept`), { method: 'POST', headers: B.H() });
+  await until(async () => (await B.snap()).items.find((i) => i.kind === 'text' && JSON.stringify(i).includes('copied on A 4711')), 'clipboard text arrives'); ok('one click sends the clipboard as a note');
+  r = await fetch(A.api('host/peers/0000000000000000/send-clipboard'), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 404); ok('and an unknown device is refused');
+
+  let hist = (await (await fetch(A.api('host/history'), { headers: A.H() })).json()).entries;
+  assert.ok(hist.some((e) => e.dir === 'sent' && e.kind === 'text' && e.name.includes('copied on A 4711'))); ok('the sender keeps a history of what it sent');
+  assert.ok(hist.some((e) => e.dir === 'sent' && e.name === 'pin-me.txt' && e.here)); ok('with the file still findable');
+  const bh = (await (await fetch(B.api('host/history'), { headers: B.H() })).json()).entries;
+  assert.ok(bh.some((e) => e.dir === 'received' && e.name === 'pin-me.txt' && e.peer === 'test-a')); ok('the receiver keeps its own history with the senders name');
+  assert.equal((await (await fetch(A.api('host/history?q=zzznomatch'), { headers: A.H() })).json()).entries.length, 0); ok('history can be searched');
+  assert.ok((await (await fetch(A.api('host/history?q=PIN-ME'), { headers: A.H() })).json()).entries.length >= 1); ok('case does not matter in the search');
+  r = await fetch(A.api('host/history'), { headers: { 'x-sendit': '1', cookie: pc } });
+  assert.ok(r.status === 403 || r.status === 404); ok('phones cannot read the history');
+  const pm = hist.find((e) => e.name === 'pin-me.txt');
+  r = await fetch(A.api(`host/history/${pm.id}/resend`), { method: 'POST', headers: A.H(), body: JSON.stringify({ peer: peerOfA.id }) });
+  assert.equal(r.status, 200);
+  const rs = await until(async () => (await B.snap()).nearby.offers[0], 'resend offer');
+  assert.ok(JSON.stringify(rs).includes('pin-me.txt')); ok('a past file can be sent again');
+  await fetch(B.api(`host/offers/${rs.id}/decline`), { method: 'POST', headers: B.H() });
+
+  const W = path.join(tmp, 'watched'); fs.mkdirSync(W); fs.writeFileSync(path.join(W, 'old.txt'), 'old');
+  r = await fetch(A.api('host/watch'), { method: 'POST', headers: A.H(), body: JSON.stringify({ dir: A.recv, peer: peerOfA.id }) });
+  assert.equal(r.status, 400); ok('the folder you receive into cannot be watched');
+  r = await fetch(A.api('host/watch'), { method: 'POST', headers: A.H(), body: JSON.stringify({ dir: W, peer: peerOfA.id }) });
+  assert.equal(r.status, 200); assert.equal((await A.snap()).nearby.watch.name, 'test-b'); ok('a folder can be watched');
+  await sleep(4000);
+  fs.writeFileSync(path.join(W, 'fresh.txt'), 'fresh file');
+  fs.writeFileSync(path.join(W, 'half.part'), 'x');
+  const wo = await until(async () => (await B.snap()).nearby.offers[0], 'auto-send offer', 40000);
+  assert.deepEqual(wo.names, ['fresh.txt']); ok('a new file is offered on its own, old files and part files are not');
+  await fetch(B.api(`host/offers/${wo.id}/accept`), { method: 'POST', headers: B.H() });
+  await until(() => fs.existsSync(path.join(B.recv, 'fresh.txt')), 'auto-sent file arrives');
+  assert.equal(fs.readFileSync(path.join(B.recv, 'fresh.txt'), 'utf8'), 'fresh file'); ok('and arrives intact');
+  await fetch(A.api('host/watch'), { method: 'POST', headers: A.H(), body: JSON.stringify({ off: true }) });
+  assert.equal((await A.snap()).nearby.watch, null); ok('auto-send can be stopped');
+  await fetch(A.api('host/history'), { method: 'DELETE', headers: A.H() });
+  assert.equal((await (await fetch(A.api('host/history'), { headers: A.H() })).json()).entries.length, 0); ok('history can be cleared');
 
   // switching off
   await fetch(B.api('host/nearby'), { method: 'POST', headers: B.H(), body: JSON.stringify({ on: false }) });
