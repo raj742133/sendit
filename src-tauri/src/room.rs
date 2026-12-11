@@ -318,6 +318,25 @@ fn wellformed_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Undoes an upload's bookkeeping however its request ends, including being dropped mid-way.
+struct UploadGuard {
+    room: Room,
+    up_id: String,
+    target: PathBuf,
+    rkey: Option<String>,
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        let mut st = self.room.st();
+        st.arriving.remove(&self.up_id);
+        st.reserved.remove(&self.target);
+        if let Some(k) = &self.rkey {
+            st.resuming.remove(k);
+        }
+    }
+}
+
 /// A resumable upload carries its own id, where it starts and how big the whole file is.
 struct Resume {
     uid: String,
@@ -1115,6 +1134,8 @@ impl Room {
             from_name
         };
 
+        // If the client vanishes and this request is dropped half way, the bookkeeping must still be undone.
+        let _cleanup = UploadGuard { room: self.clone(), up_id: up_id.clone(), target: target.clone(), rkey: rkey.clone() };
         let result: Result<(), ()> = async {
             let mut file = if start > 0 { tokio::fs::OpenOptions::new().append(true).open(&tmp).await.map_err(|_| ())? } else { tokio::fs::File::create(&tmp).await.map_err(|_| ())? };
             let mut stream = body.into_data_stream();
@@ -1141,14 +1162,7 @@ impl Room {
         }
         .await;
 
-        {
-            let mut st = self.st();
-            st.arriving.remove(&up_id);
-            st.reserved.remove(&target);
-            if let Some(k) = &rkey {
-                st.resuming.remove(k);
-            }
-        }
+        drop(_cleanup);
         if result.is_err() {
             // A resumable upload keeps what arrived so the next attempt can carry on from there.
             if resume.is_none() {
