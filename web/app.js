@@ -988,6 +988,7 @@ function renderWatch(nb) {
     if (!opts.length) opts.push(h('option', { value: '' }, 'No device nearby'));
     sel.replaceChildren(...opts);
     sel.value = want;
+    if (!sel.value && sel.options.length && sel.options[0].value) sel.selectedIndex = 0;
   }
   $('w-dir').textContent = nb.watch ? `\u2192 ${nb.watch.dir}` : '';
   $('w-dir').title = nb.watch ? nb.watch.dir : '';
