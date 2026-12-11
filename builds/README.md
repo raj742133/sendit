@@ -7,7 +7,8 @@ The newest Windows build is also on the [Releases page](https://github.com/raj74
 
 | Version | Download | Size | SHA-256 |
 |---|---|---|---|
-| 1.7.0 (latest) | [SendIt-1.7.0-windows-x64.exe](windows/v1.7.0/SendIt-1.7.0-windows-x64.exe) | 7.1 MB | `c41265e3ca7dfc07…` |
+| 1.7.1 (latest) | [SendIt-1.7.1-windows-x64.exe](windows/v1.7.1/SendIt-1.7.1-windows-x64.exe) | 7.1 MB | `9a515ba344e83f4b…` |
+| 1.7.0 | [SendIt-1.7.0-windows-x64.exe](windows/v1.7.0/SendIt-1.7.0-windows-x64.exe) | 7.1 MB | `c41265e3ca7dfc07…` |
 | 1.6.0 | [SendIt-1.6.0-windows-x64.exe](windows/v1.6.0/SendIt-1.6.0-windows-x64.exe) | 7.0 MB | `c37b19dbb5c9f36b…` |
 | 1.5.0 | [SendIt-1.5.0-windows-x64.exe](windows/v1.5.0/SendIt-1.5.0-windows-x64.exe) | 7.0 MB | `e8348067b1eb0339…` |
 | 1.4.0 | [SendIt-1.4.0-windows-x64.exe](windows/v1.4.0/SendIt-1.4.0-windows-x64.exe) | 6.9 MB | `a924858fbdbbf7e3…` |
