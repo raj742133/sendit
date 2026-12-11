@@ -9,6 +9,7 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 
 const bin = process.argv[2] || process.env.SENDIT_CLI || path.join(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'debug', 'sendit-cli.exe');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sendit-nearby-'));
@@ -17,7 +18,7 @@ const ok = (n) => { pass++; console.log('  ok  ' + n); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function start(name, port) {
-  const child = spawn(bin, ['--config-dir', path.join(tmp, name, 'cfg'), '--dir', path.join(tmp, name, 'recv'), '--port', String(port), '--name', `test-${name}`, '--no-open', '--json'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(bin, ['--config-dir', path.join(tmp, name, 'cfg'), '--dir', path.join(tmp, name, 'recv'), '--port', String(port), '--name', `test-${name}`, '--no-open', '--json'], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, SENDIT_TEST_DROP: '300000' } });
   const info = await new Promise((resolve, reject) => {
     let buf = '';
     child.stdout.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) resolve(JSON.parse(buf.slice(0, i))); });
@@ -332,6 +333,42 @@ try {
   r = await fetch(A.api(`host/peers/${peerOfA.id}/send-paths`), { method: 'POST', headers: A.H(), body: JSON.stringify({ paths: [tf] }) });
   await until(async () => (await A.snap()).nearby.sends.find((x) => x.state === 'pin'), 'untrusted send needs the PIN again'); ok('after that the PIN is needed again');
   await fetch(B.api('host/pin'), { method: 'POST', headers: B.H(), body: JSON.stringify({ pin: '' }) });
+
+  // resume: SendIt to SendIt carries on after a dropped connection (the debug build drops A's first attempt after 300 KB)
+  const big = crypto.randomBytes(2_000_000); const bf = path.join(tmp, 'big-resume.bin'); fs.writeFileSync(bf, big);
+  r = await fetch(A.api(`host/peers/${peerOfA.id}/send-paths`), { method: 'POST', headers: A.H(), body: JSON.stringify({ paths: [bf] }) });
+  assert.equal(r.status, 200);
+  const bo = await until(async () => (await B.snap()).nearby.offers.find((o) => JSON.stringify(o).includes('big-resume.bin')), 'big offer');
+  await fetch(B.api(`host/offers/${bo.id}/accept`), { method: 'POST', headers: B.H() });
+  await until(() => fs.existsSync(path.join(B.recv, 'big-resume.bin')), 'big file arrives after the drop', 60000);
+  assert.ok(fs.readFileSync(path.join(B.recv, 'big-resume.bin')).equals(big)); ok('a send that broke half way carries on and arrives byte for byte');
+  const bs = (await A.snap()).nearby.sends.find((x) => x.label.includes('big-resume'));
+  assert.equal(bs.state, 'done'); assert.equal(bs.sent, bs.total); ok('and the sender shows it as done, with the right byte count');
+  assert.ok(!fs.readdirSync(B.recv).some((n) => n.startsWith('.sendit-resume-'))); ok('no leftover partial files');
+
+  // the receiving side of the same protocol, driven by hand
+  const raw = crypto.randomBytes(200_000);
+  const lsb = `${B.origin}/api/localsend/v2`;
+  const rawPrep = fetch(`${lsb}/prepare-upload`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ info: { alias: 'rawsender', version: '2.0', deviceType: 'desktop', fingerprint: 'raw-fp-1', port: 1, protocol: 'http' }, files: { a: { id: 'a', fileName: 'raw.bin', size: raw.length, fileType: 'application/octet-stream' } } }) });
+  const ro = await until(async () => (await B.snap()).nearby.offers.find((o) => o.from === 'rawsender'), 'raw offer');
+  await fetch(B.api(`host/offers/${ro.id}/accept`), { method: 'POST', headers: B.H() });
+  const rp = await (await rawPrep).json();
+  const qs = (extra = '') => `sessionId=${rp.sessionId}&fileId=a&token=${rp.files.a}${extra}`;
+  await new Promise((resolve) => {
+    const rq = http.request(`${lsb}/upload?${qs('&offset=0')}`, { method: 'POST', headers: { 'content-length': raw.length } });
+    rq.on('error', () => {}); rq.write(raw.subarray(0, 50_000));
+    setTimeout(() => { rq.destroy(); resolve(); }, 300);
+  });
+  let st;
+  for (let i = 0; i < 20; i++) { st = await (await fetch(`${lsb}/upload-status?${qs()}`)).json(); if (!st.busy) break; await sleep(300); }
+  assert.ok(st.have > 0 && st.have <= 50_000 && !st.busy); ok('the receiver reports how much of a broken upload it kept');
+  r = await fetch(`${lsb}/upload-status?sessionId=${rp.sessionId}&fileId=a&token=wrong`);
+  assert.equal(r.status, 403); ok('and only to the holder of the token');
+  r = await fetch(`${lsb}/upload?${qs('&offset=' + (st.have + 7))}`, { method: 'POST', body: raw.subarray(st.have + 7) });
+  assert.equal(r.status, 409); ok('a wrong starting point is refused');
+  r = await fetch(`${lsb}/upload?${qs('&offset=' + st.have)}`, { method: 'POST', body: raw.subarray(st.have) });
+  assert.equal(r.status, 200);
+  assert.ok(fs.readFileSync(path.join(B.recv, 'raw.bin')).equals(raw)); ok('sending the rest completes the file intact');
 
   // switching off
   await fetch(B.api('host/nearby'), { method: 'POST', headers: B.H(), body: JSON.stringify({ on: false }) });

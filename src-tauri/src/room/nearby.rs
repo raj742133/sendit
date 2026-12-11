@@ -99,6 +99,8 @@ pub(super) struct Outgoing {
     stop_n: Arc<tokio::sync::Notify>,
     client: reqwest::Client,
     secure: bool,
+    /// The receiver is a SendIt that can carry on a half-sent file.
+    resumable: bool,
     session: String,
     tokens: HashMap<String, String>,
     base: String,
@@ -392,6 +394,7 @@ impl Room {
                 self.prepare_upload(addr.ip(), bytes, trusted).await
             }
             ("POST", "upload") => self.peer_upload(addr.ip(), &q, req.into_body()).await,
+            ("GET", "upload-status") => self.peer_upload_status(addr.ip(), &q).await,
             ("POST", "cancel") => {
                 let sid = q.get("sessionId").cloned().unwrap_or_default();
                 let removed = {
@@ -504,6 +507,21 @@ impl Room {
         }
     }
 
+    /// How much of a file has arrived, for a SendIt sender that lost its connection.
+    async fn peer_upload_status(&self, ip: IpAddr, q: &HashMap<String, String>) -> Response<Body> {
+        let (sid, fid, token) = (q.get("sessionId").cloned().unwrap_or_default(), q.get("fileId").cloned().unwrap_or_default(), q.get("token").cloned().unwrap_or_default());
+        let (busy, from, size) = {
+            let st = self.st();
+            let Some(o) = st.offers.get(&sid).filter(|o| o.accepted && o.from_ip == ip) else { return err(StatusCode::FORBIDDEN, "invalid") };
+            let Some(f) = o.files.iter().find(|f| f.id == fid && safe_eq(&f.token, &token)) else { return err(StatusCode::FORBIDDEN, "invalid") };
+            (f.started, format!("peer:{}", &peer_id(&o.from_fp)[..8]), f.size)
+        };
+        let base_dir = self.st().receive_dir.clone();
+        let uid = sha(&format!("{sid}|{fid}"))[..32].to_string();
+        let have = tokio::fs::metadata(resume_path(&base_dir, &from, &uid)).await.map(|m| m.len()).unwrap_or(0).min(size);
+        json_resp(StatusCode::OK, json!({ "have": have, "busy": busy }))
+    }
+
     async fn peer_upload(&self, ip: IpAddr, q: &HashMap<String, String>, body: Body) -> Response<Body> {
         let (sid, fid, token) = (q.get("sessionId").cloned().unwrap_or_default(), q.get("fileId").cloned().unwrap_or_default(), q.get("token").cloned().unwrap_or_default());
         if sid.is_empty() || fid.is_empty() || token.is_empty() {
@@ -538,7 +556,9 @@ impl Room {
             rand_b64(8).chars().filter(|c| c.is_ascii_alphanumeric()).collect()
         };
         let from = format!("peer:{}", &peer_id(&fp)[..8]);
-        let res = self.store_file(base_dir, segs, batch, size, from, Some(alias), Store::Received, body, None).await;
+        // A SendIt sender says where it starts (`offset`), so a dropped connection can be carried on.
+        let resume = q.get("offset").and_then(|o| o.parse::<u64>().ok()).filter(|o| *o <= size).map(|offset| Resume { uid: sha(&format!("{sid}|{fid}"))[..32].to_string(), offset, total: size });
+        let res = self.store_file(base_dir, segs, batch, size, from, Some(alias), Store::Received, body, resume).await;
 
         let all_done = {
             let mut st = self.st();
@@ -765,6 +785,7 @@ impl Room {
                     stop_n: Arc::new(tokio::sync::Notify::new()),
                     client: client.clone(),
                     secure: peer.https,
+                    resumable: peer.https && !peer.pk.is_empty(),
                     session: String::new(),
                     tokens: HashMap::new(),
                     base: peer.base(),
@@ -833,30 +854,44 @@ impl Room {
     }
 
     /// POST one file to the peer. `body` is counted as it goes, which drives the progress bar.
-    async fn post_file(&self, send_id: &str, pid: &str, file_id: &str, size: u64, body: reqwest::Body) -> Result<(), ()> {
+    /// Send one file. `offset` is where the body starts (a resumed file). On failure the error says whether trying again can help.
+    async fn post_file(&self, send_id: &str, pid: &str, file_id: &str, size: u64, offset: Option<u64>, body: reqwest::Body) -> Result<(), bool> {
         let (base, session, token, client) = {
             let st = self.st();
-            let Some(o) = st.outgoing.get(send_id) else { return Err(()) };
+            let Some(o) = st.outgoing.get(send_id) else { return Err(false) };
             if o.peer_pid != pid || o.state != "sending" {
-                return Err(());
+                return Err(false);
             }
-            let Some(t) = o.tokens.get(file_id) else { return Err(()) };
+            let Some(t) = o.tokens.get(file_id) else { return Err(false) };
             (o.base.clone(), o.session.clone(), t.clone(), o.client.clone())
         };
-        let qs = form_urlencoded::Serializer::new(String::new()).append_pair("sessionId", &session).append_pair("fileId", file_id).append_pair("token", &token).finish();
-        let Some((stop, stop_n)) = self.stopper(send_id) else { return Err(()) };
+        let qs = {
+            let mut ser = form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("sessionId", &session).append_pair("fileId", file_id).append_pair("token", &token);
+            if let Some(off) = offset {
+                ser.append_pair("offset", &off.to_string());
+            }
+            ser.finish()
+        };
+        let Some((stop, stop_n)) = self.stopper(send_id) else { return Err(false) };
         if stop.load(Ordering::SeqCst) {
-            return Err(());
+            return Err(false);
         }
-        let req = client.post(format!("{base}/api/localsend/v2/upload?{qs}")).header(header::CONTENT_LENGTH, size).body(body).send();
+        let req = client.post(format!("{base}/api/localsend/v2/upload?{qs}")).header(header::CONTENT_LENGTH, size - offset.unwrap_or(0)).body(body).send();
         let r = tokio::select! {
             r = req => r,
-            _ = stop_n.notified() => return Err(()),
+            _ = stop_n.notified() => return Err(false),
         };
-        let ok = r.map(|r| r.status().is_success()).unwrap_or(false);
+        let (ok, retry) = match &r {
+            Ok(r) => (r.status().is_success(), r.status().is_server_error() || r.status() == StatusCode::CONFLICT || r.status() == StatusCode::FORBIDDEN),
+            Err(_) => (false, true),
+        };
         if !ok {
-            self.set_send_state(send_id, "failed");
-            return Err(());
+            // A resumable send is given another go by the caller; only a final failure shows as failed.
+            if !(offset.is_some() && retry) {
+                self.set_send_state(send_id, "failed");
+            }
+            return Err(retry);
         }
         let finished = {
             let mut st = self.st();
@@ -874,6 +909,19 @@ impl Room {
             self.notify();
         }
         Ok(())
+    }
+
+    /// Ask a SendIt receiver how many bytes of a file it already holds, and whether it is still busy with a broken attempt.
+    async fn upload_have(&self, send_id: &str, file_id: &str) -> Option<(u64, bool)> {
+        let (base, session, token, client) = {
+            let st = self.st();
+            let o = st.outgoing.get(send_id)?;
+            (o.base.clone(), o.session.clone(), o.tokens.get(file_id)?.clone(), o.client.clone())
+        };
+        let qs = form_urlencoded::Serializer::new(String::new()).append_pair("sessionId", &session).append_pair("fileId", file_id).append_pair("token", &token).finish();
+        let r = client.get(format!("{base}/api/localsend/v2/upload-status?{qs}")).timeout(Duration::from_secs(10)).send().await.ok()?;
+        let v: Value = r.json().await.ok()?;
+        Some((v["have"].as_u64()?, v["busy"].as_bool().unwrap_or(false)))
     }
 
     fn counter(&self, send_id: &str) -> Arc<AtomicU64> {
@@ -901,25 +949,75 @@ impl Room {
             let sent = me.counter(&send_id);
             let names: Vec<String> = found.iter().map(|f| f.1.clone()).collect();
             let path_for_log: Vec<PathBuf> = found.iter().map(|f| f.0.clone()).collect();
+            let resumable = me.st().outgoing.get(&send_id).map(|o| o.resumable).unwrap_or(false);
             for (i, (path, _, size)) in found.into_iter().enumerate() {
-                let Ok(file) = tokio::fs::File::open(&path).await else {
-                    me.set_send_state(&send_id, "failed");
-                    return;
-                };
-                let (c, m) = (sent.clone(), me.clone());
-                let mut last = Instant::now();
-                let stream = ReaderStream::with_capacity(file, 256 * 1024).map(move |r| {
-                    if let Ok(b) = &r {
-                        c.fetch_add(b.len() as u64, Ordering::Relaxed);
-                        if last.elapsed() > Duration::from_millis(300) {
-                            last = Instant::now();
-                            m.notify();
+                let fid = format!("f{i}");
+                let base = sent.load(Ordering::Relaxed);
+                let mut offset = 0u64;
+                let mut tries = 0;
+                loop {
+                    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+                        me.set_send_state(&send_id, "failed");
+                        return;
+                    };
+                    if offset > 0 && tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(offset)).await.is_err() {
+                        me.set_send_state(&send_id, "failed");
+                        return;
+                    }
+                    sent.store(base + offset, Ordering::Relaxed);
+                    let (c, m) = (sent.clone(), me.clone());
+                    let mut last = Instant::now();
+                    // Debug builds only: a test can make the first attempt break part way, to prove the resume.
+                    let drop_at = if cfg!(debug_assertions) && tries == 0 && offset == 0 { std::env::var("SENDIT_TEST_DROP").ok().and_then(|v| v.parse::<u64>().ok()) } else { None };
+                    let mut seen = 0u64;
+                    let stream = ReaderStream::with_capacity(file, 256 * 1024).map(move |r| {
+                        if let (Ok(b), Some(d)) = (&r, drop_at) {
+                            seen += b.len() as u64;
+                            if seen > d {
+                                return Err(std::io::Error::other("test drop"));
+                            }
+                        }
+                        if let Ok(b) = &r {
+                            c.fetch_add(b.len() as u64, Ordering::Relaxed);
+                            if last.elapsed() > Duration::from_millis(300) {
+                                last = Instant::now();
+                                m.notify();
+                            }
+                        }
+                        r
+                    });
+                    match me.post_file(&send_id, &pid, &fid, size, resumable.then_some(offset), reqwest::Body::wrap_stream(stream)).await {
+                        Ok(()) => break,
+                        Err(true) if resumable && tries < 8 => {
+                            tries += 1;
+                            // The connection broke: find out how much the other side kept, then carry on from there.
+                            let mut waited = 0;
+                            loop {
+                                tokio::time::sleep(Duration::from_secs(1 + (tries as u64).min(4))).await;
+                                waited += 1;
+                                if me.stopper(&send_id).map(|(s, _)| s.load(Ordering::SeqCst)).unwrap_or(true) {
+                                    return;
+                                }
+                                match me.upload_have(&send_id, &fid).await {
+                                    Some((have, false)) => {
+                                        offset = have.min(size);
+                                        break;
+                                    }
+                                    _ if waited > 20 => {
+                                        me.set_send_state(&send_id, "failed");
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if resumable {
+                                me.set_send_state(&send_id, "failed");
+                            }
+                            return;
                         }
                     }
-                    r
-                });
-                if me.post_file(&send_id, &pid, &format!("f{i}"), size, reqwest::Body::wrap_stream(stream)).await.is_err() {
-                    return;
                 }
                 let who = me.find_peer(&pid).map(|p| p.alias).unwrap_or_default();
                 me.record_history("sent", "file", &names[i], size, &who, Some(&path_for_log[i]));
@@ -943,7 +1041,7 @@ impl Room {
             };
             me.counter(&send_id).fetch_add(len, Ordering::Relaxed);
             let first: String = text.trim().lines().next().unwrap_or("").chars().take(80).collect();
-            if me.post_file(&send_id, &pid, "f0", len, reqwest::Body::from(text)).await.is_ok() {
+            if me.post_file(&send_id, &pid, "f0", len, None, reqwest::Body::from(text)).await.is_ok() {
                 let who = me.find_peer(&pid).map(|p| p.alias).unwrap_or_default();
                 me.record_history("sent", "text", &first, len, &who, None);
             }
@@ -1012,11 +1110,11 @@ impl Room {
                 }
             }
         });
-        let r = self.post_file(send_id, pid, file_id, size, reqwest::Body::wrap_stream(RxStream(rx))).await;
+        let r = self.post_file(send_id, pid, file_id, size, None, reqwest::Body::wrap_stream(RxStream(rx))).await;
         pump.abort();
         match r {
             Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
-            Err(()) => err(StatusCode::BAD_GATEWAY, "send-failed"),
+            Err(_) => err(StatusCode::BAD_GATEWAY, "send-failed"),
         }
     }
 }
