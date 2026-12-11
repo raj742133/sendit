@@ -18,7 +18,7 @@ const ok = (n) => { pass++; console.log('  ok  ' + n); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function start(name, port) {
-  const child = spawn(bin, ['--config-dir', path.join(tmp, name, 'cfg'), '--dir', path.join(tmp, name, 'recv'), '--port', String(port), '--name', `test-${name}`, '--no-open', '--json'], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, SENDIT_TEST_DROP: '300000' } });
+  const child = spawn(bin, ['--config-dir', path.join(tmp, name, 'cfg'), '--dir', path.join(tmp, name, 'recv'), '--port', String(port), '--name', `test-${name}`, '--no-open', '--json'], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, SENDIT_TEST_DROP: '300000', SENDIT_TEST_SLOW: '150' } });
   const info = await new Promise((resolve, reject) => {
     let buf = '';
     child.stdout.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) resolve(JSON.parse(buf.slice(0, i))); });
@@ -53,6 +53,7 @@ async function until(fn, what, ms = 25000) {
 
 const A = await start('a', 47961);
 const B = await start('b', 47962);
+let C;
 try {
   // discovery
   const peerOfA = await until(async () => (await A.snap()).nearby.peers.find((p) => p.name === 'test-b'), 'A discovers B');
@@ -370,6 +371,51 @@ try {
   assert.equal(r.status, 200);
   assert.ok(fs.readFileSync(path.join(B.recv, 'raw.bin')).equals(raw)); ok('sending the rest completes the file intact');
 
+  // the same files to several devices at once
+  C = await start('c', 47963);
+  const peerC = await until(async () => (await A.snap()).nearby.peers.find((p) => p.name === 'test-c'), 'A discovers C');
+  r = await fetch(A.api('host/send-many'), { method: 'POST', headers: A.H(), body: JSON.stringify({ peers: ['0000000000000000'], paths: [tf] }) });
+  assert.equal(r.status, 404); ok('sending to a device that is not there is refused');
+  const bothFile = path.join(tmp, 'for-both.txt'); fs.writeFileSync(bothFile, 'hello to both');
+  r = await fetch(A.api('host/send-many'), { method: 'POST', headers: A.H(), body: JSON.stringify({ peers: [peerOfA.id, peerC.id, peerC.id, 'nonsense'], paths: [bothFile] }) });
+  assert.equal(r.status, 200);
+  const multi = await r.json();
+  assert.equal(multi.devices, 2); assert.equal(multi.count, 1); ok('one request offers the files to each device once (duplicates and unknown ids dropped)');
+  for (const X of [B, C]) {
+    const ofr = await until(async () => (await X.snap()).nearby.offers.find((o) => o.names.includes('for-both.txt')), `offer reaches ${X.name}`);
+    await fetch(X.api(`host/offers/${ofr.id}/accept`), { method: 'POST', headers: X.H() });
+  }
+  await until(() => fs.existsSync(path.join(B.recv, 'for-both.txt')) && fs.existsSync(path.join(C.recv, 'for-both.txt')), 'both receive the file');
+  assert.equal(fs.readFileSync(path.join(C.recv, 'for-both.txt'), 'utf8'), 'hello to both'); ok('both devices get the file');
+  await until(async () => (await A.snap()).nearby.sends.filter((x) => x.label.includes('for-both') && x.state === 'done').length === 2, 'both sends show done'); ok('and both sends show as done');
+
+  // pause and resume a running send
+  const pauseBuf = crypto.randomBytes(8_000_000); const pauseFile = path.join(tmp, 'big-pause.bin'); fs.writeFileSync(pauseFile, pauseBuf);
+  r = await fetch(A.api(`host/peers/${peerC.id}/send-paths`), { method: 'POST', headers: A.H(), body: JSON.stringify({ paths: [pauseFile] }) });
+  assert.equal(r.status, 200);
+  const pauseOffer = await until(async () => (await C.snap()).nearby.offers.find((o) => o.names.includes('big-pause.bin')), 'pause offer');
+  await fetch(C.api(`host/offers/${pauseOffer.id}/accept`), { method: 'POST', headers: C.H() });
+  const running = await until(async () => (await A.snap()).nearby.sends.find((x) => x.label.includes('big-pause') && x.state === 'sending' && x.sent > 0), 'send is running');
+  assert.equal(running.pausable, true); ok('a file send to another SendIt can be paused');
+  r = await fetch(A.api(`host/sends/${running.id}/resume`), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 409); ok('resuming something that is not paused is refused');
+  r = await fetch(A.api(`host/sends/${running.id}/pause`), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 200);
+  await sleep(600);
+  const pz1 = (await A.snap()).nearby.sends.find((x) => x.id === running.id);
+  assert.equal(pz1.state, 'paused'); ok('pausing shows the send as paused');
+  await sleep(1800);
+  const pz2 = (await A.snap()).nearby.sends.find((x) => x.id === running.id);
+  assert.equal(pz2.state, 'paused'); assert.equal(pz2.sent, pz1.sent); assert.ok(pz2.sent < pz2.total); ok('nothing is sent while it is paused');
+  assert.ok(!fs.existsSync(path.join(C.recv, 'big-pause.bin'))); ok('and the file is not delivered half-way');
+  r = await fetch(A.api(`host/sends/${running.id}/resume`), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 200);
+  await until(() => fs.existsSync(path.join(C.recv, 'big-pause.bin')), 'paused file arrives after resume', 90000);
+  assert.ok(fs.readFileSync(path.join(C.recv, 'big-pause.bin')).equals(pauseBuf)); ok('resuming carries on and the file arrives byte for byte');
+  const pzDone = await until(async () => (await A.snap()).nearby.sends.find((x) => x.id === running.id && x.state === 'done'), 'pause send done');
+  assert.equal(pzDone.sent, pzDone.total); ok('and the sender shows it as done with the right byte count');
+  r = await fetch(A.api(`host/sends/${running.id}/pause`), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 409); ok('a finished send cannot be paused');
   // switching off
   await fetch(B.api('host/nearby'), { method: 'POST', headers: B.H(), body: JSON.stringify({ on: false }) });
   r = await fetch(`${base}/info`);
@@ -379,7 +425,7 @@ try {
   console.error('\nFAILED:', e.message);
   process.exitCode = 1;
 } finally {
-  A.child.kill(); B.child.kill();
+  A.child.kill(); B.child.kill(); if (C) C.child.kill();
   await sleep(300);
   try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
 }

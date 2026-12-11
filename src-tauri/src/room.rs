@@ -813,6 +813,20 @@ async fn handle(State(room): State<Room>, ConnectInfo(addr): ConnectInfo<SocketA
         }
         return static_file("index.html", true);
     }
+    if route == "/manifest.webmanifest" {
+        if req.method() != Method::GET && req.method() != Method::HEAD {
+            return not_found();
+        }
+        // start_url "./" resolves to this private link, so the home-screen icon opens the same room.
+        let m = r##"{"name":"SendIt","short_name":"SendIt","start_url":"./","scope":"./","display":"standalone","background_color":"#f4f1ea","theme_color":"#2a3099","icons":[{"src":"/s/icon.png","sizes":"512x512","type":"image/png","purpose":"any"}]}"##;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/manifest+json")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("x-content-type-options", "nosniff")
+            .body(Body::from(m))
+            .unwrap_or_else(|_| not_found());
+    }
     let Some(api) = route.strip_prefix("/api/") else { return not_found() };
 
     let method = req.method().clone();
@@ -840,7 +854,7 @@ fn static_file(rel: &str, is_index: bool) -> Response<Body> {
     if is_index {
         b = b.header(header::CACHE_CONTROL, "no-store").header(
             "content-security-policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         );
     } else if rel.ends_with(".woff2") {
         b = b.header(header::CACHE_CONTROL, "public, max-age=86400");

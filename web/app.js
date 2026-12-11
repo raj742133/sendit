@@ -764,6 +764,7 @@ boot();
 // ---- nearby devices (LocalSend-compatible) ----------------------------------
 
 const peerEls = new Map(); // id -> <li>
+const picked = new Set(); // peer ids ticked for sending the same files to several devices
 const offerEls = new Map();
 let peers = [];
 
@@ -815,6 +816,7 @@ function sendStatus(send) {
       if (bps > 1024) { bits.push(`${fmtSize(Math.round(bps))}/s`); const eta = fmtEta((send.total - send.sent) / bps); if (eta && pct < 100) bits.push(eta); }
       return { cls: 'go', text: bits.join(' · '), p: send.total ? send.sent / send.total : 0 };
     }
+    case 'paused': return { cls: 'wait', text: `Paused ${send.label}  ${send.total ? Math.min(100, Math.round((send.sent / send.total) * 100)) : 0}%. Resume to carry on where it stopped.`, p: send.total ? send.sent / send.total : 0 };
     case 'cancelled': return { cls: 'bad', text: 'Cancelled.', p: null };
     case 'pin': return { cls: 'wait', text: 'This device asks for a PIN. Type it to send.', p: null };
     case 'done': return { cls: 'ok', text: `Sent ${send.label}`, p: 1 };
@@ -829,7 +831,9 @@ function buildPeer(p) {
   const li = h('li', { class: 'peer peer--in', 'data-id': p.id },
     h('div', { class: 'peer__top' },
       h('span', { class: 'peer__icon' }, icon(peerIcon(p.type))),
-      h('div', { class: 'peer__txt' }, h('b', { class: 'peer__name' }), h('span', { class: 'peer__sub typed' }))),
+      h('div', { class: 'peer__txt' }, h('b', { class: 'peer__name' }), h('span', { class: 'peer__sub typed' })),
+      h('label', { class: 'peer__pick', title: 'Select several devices to send the same files to all of them', hidden: true },
+        h('input', { type: 'checkbox', 'aria-label': 'Select this device' }), 'Select')),
     h('div', { class: 'peer__btns' },
       h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-act': 'files' }, icon('up'), 'Send files'),
       h('button', { class: 'btn btn--sm', type: 'button', 'data-act': 'folder' }, icon('folder'), 'Folder'),
@@ -845,7 +849,9 @@ function buildPeer(p) {
       h('span', { class: 'peer__spin', 'aria-hidden': 'true' }),
       h('span', { class: 'peer__check', 'aria-hidden': 'true' }, icon('check')),
       h('span', { class: 'peer__msg' }),
-      h('button', { class: 'btn btn--sm btn--bare peer__cancel', type: 'button', hidden: true }, icon('x'), 'Cancel'),
+      h('span', { class: 'peer__acts' },
+        h('button', { class: 'btn btn--sm btn--bare peer__pause', type: 'button', hidden: true }, 'Pause'),
+        h('button', { class: 'btn btn--sm btn--bare peer__cancel', type: 'button', hidden: true }, icon('x'), 'Cancel')),
       h('form', { class: 'peer__pin', hidden: true, autocomplete: 'off' },
         h('input', { type: 'text', maxlength: '16', placeholder: 'PIN', 'aria-label': 'PIN for this device', autocomplete: 'off', spellcheck: 'false' }),
         h('button', { class: 'btn btn--sm btn--primary', type: 'submit' }, 'Send')),
@@ -862,6 +868,14 @@ function buildPeer(p) {
   });
   li.addEventListener('animationend', (e) => { if (e.animationName === 'peerIn') li.classList.remove('peer--in'); });
   li.querySelector('.peer__cancel').addEventListener('click', () => { if (li.dataset.send) api(`${nbp()}sends/${li.dataset.send}/cancel`, { method: 'POST' }).catch(() => {}); });
+  li.querySelector('.peer__pause').addEventListener('click', () => {
+    if (li.dataset.send) api(`host/sends/${li.dataset.send}/${li.dataset.paused === '1' ? 'resume' : 'pause'}`, { method: 'POST' }).catch(() => {});
+  });
+  li.querySelector('.peer__pick input').addEventListener('change', (e) => {
+    if (e.target.checked) picked.add(li.dataset.id); else picked.delete(li.dataset.id);
+    li.classList.toggle('is-picked', e.target.checked);
+    renderMulti();
+  });
   const tf = li.querySelector('.peer__text');
   li.querySelector('[data-act=text]').addEventListener('click', () => { tf.hidden = !tf.hidden; if (!tf.hidden) tf.querySelector('textarea').focus(); });
   li.querySelector('[data-act=paste]').addEventListener('click', async () => {
@@ -908,7 +922,12 @@ function updatePeer(li, p, send) {
   li.querySelector('.peer__sub').textContent = `${p.ip ? `${p.ip} · ` : ''}${p.secure ? 'encrypted' : 'not encrypted'}`;
   li.title = `${p.name}${p.model ? ` (${p.model})` : ''}${p.ip ? ` · ${p.ip}` : ''}`;
   const box = li.querySelector('.peer__status');
-  const busy = send && (send.state === 'waiting' || send.state === 'sending' || send.state === 'pin');
+  li.querySelector('.peer__pick').hidden = !state.me.host;
+  const busy = send && (send.state === 'waiting' || send.state === 'sending' || send.state === 'pin' || send.state === 'paused');
+  const pz = li.querySelector('.peer__pause');
+  pz.hidden = !(send && send.pausable && state.me.host && (send.state === 'sending' || send.state === 'paused'));
+  pz.textContent = send && send.state === 'paused' ? 'Resume' : 'Pause';
+  li.dataset.paused = send && send.state === 'paused' ? '1' : '0';
   const needPin = send && send.state === 'pin';
   const pinForm = li.querySelector('.peer__pin');
   if (pinForm.hidden === needPin) { pinForm.hidden = !needPin; if (needPin) pinForm.querySelector('input').focus(); }
@@ -1049,6 +1068,7 @@ function renderNearby(s) {
     li.classList.add('peer--out');
     setTimeout(() => li.remove(), 220);
   }
+  renderMulti();
   $('nb-list').hidden = !peers.length;
   const radar = $('nb-radar');
   radar.hidden = !!peers.length || !nb.on;
@@ -1138,6 +1158,35 @@ async function dropOnPeer(id, dt) {
   sendFilesToPeer(id, files);
 }
 
+// ---- several devices at once (host only) ----
+function renderMulti() {
+  for (const id of [...picked]) if (!peerEls.has(id)) picked.delete(id);
+  const box = $('nb-multi');
+  box.hidden = !(state && state.me.host) || picked.size < 1;
+  $('multi-n').textContent = picked.size === 1 ? '1 device selected' : `${picked.size} devices selected`;
+}
+async function multiSend(kind) {
+  const ids = [...picked];
+  if (!ids.length) return;
+  if (hostNative) {
+    const r = await api('host/send-many', { method: 'POST', body: JSON.stringify({ peers: ids, kind }) }).catch(() => null);
+    if (r && r.ok) { const v = await r.json().catch(() => ({})); if (v.devices > 1) toast(`Offering ${v.count === 1 ? 'the file' : `${v.count} files`} to ${v.devices} devices.`); }
+    else if (r && r.status === 404) toast('Those devices are no longer nearby.');
+    else if (r) toast('Could not send. Are the devices still on the network?');
+    return;
+  }
+  const input = $(kind === 'folder' ? 'peer-folder-input' : 'peer-file-input');
+  input.dataset.peer = '*';
+  input.click();
+}
+$('multi-files').addEventListener('click', () => multiSend('files'));
+$('multi-folder').addEventListener('click', () => multiSend('folder'));
+$('multi-clear').addEventListener('click', () => {
+  picked.clear();
+  for (const li of peerEls.values()) { li.classList.remove('is-picked'); li.querySelector('.peer__pick input').checked = false; }
+  renderMulti();
+});
+
 async function pickForPeer(id, kind) {
   if (hostNative) {
     const r = await api(`host/peers/${id}/pick`, { method: 'POST', body: JSON.stringify({ kind }) }).catch(() => null);
@@ -1148,8 +1197,9 @@ async function pickForPeer(id, kind) {
   input.dataset.peer = id;
   input.click();
 }
-$('peer-file-input').addEventListener('change', (e) => { sendFilesToPeer(e.target.dataset.peer, [...e.target.files].map((f) => ({ file: f, rel: '' }))); e.target.value = ''; });
-$('peer-folder-input').addEventListener('change', (e) => { sendFilesToPeer(e.target.dataset.peer, [...e.target.files].map((f) => ({ file: f, rel: f.webkitRelativePath || f.name }))); e.target.value = ''; });
+const targetsOf = (id) => (id === '*' ? [...picked] : [id]);
+$('peer-file-input').addEventListener('change', (e) => { const items = [...e.target.files].map((f) => ({ file: f, rel: '' })); for (const id of targetsOf(e.target.dataset.peer)) sendFilesToPeer(id, items); e.target.value = ''; });
+$('peer-folder-input').addEventListener('change', (e) => { const items = [...e.target.files].map((f) => ({ file: f, rel: f.webkitRelativePath || f.name })); for (const id of targetsOf(e.target.dataset.peer)) sendFilesToPeer(id, items); e.target.value = ''; });
 
 // ---- updates (from GitHub Releases; the app checks on its own and the host decides) ----
 const UP_ERR = {

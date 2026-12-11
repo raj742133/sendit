@@ -101,6 +101,10 @@ pub(super) struct Outgoing {
     secure: bool,
     /// The receiver is a SendIt that can carry on a half-sent file.
     resumable: bool,
+    /// The host can pause this send (file sends to a SendIt receiver that can carry on where it stopped).
+    pausable: bool,
+    paused: Arc<AtomicBool>,
+    pause_n: Arc<tokio::sync::Notify>,
     session: String,
     tokens: HashMap<String, String>,
     base: String,
@@ -348,7 +352,7 @@ impl Room {
             .map(|o| {
                 json!({
                     "id": o.id, "peer": o.peer_pid, "to": o.peer_alias, "label": o.label, "files": o.files, "doneFiles": o.done_files,
-                    "total": o.total, "sent": o.sent.load(Ordering::Relaxed), "state": o.state, "secure": o.secure,
+                    "total": o.total, "sent": o.sent.load(Ordering::Relaxed), "state": o.state, "secure": o.secure, "pausable": o.pausable,
                 })
             })
             .collect();
@@ -731,6 +735,52 @@ impl Room {
         self.st().outgoing.get(id).map(|o| (o.stop.clone(), o.stop_n.clone()))
     }
 
+    /// Pause or resume a file send. A pause drops the connection; the receiver keeps what it has and the
+    /// send carries on from there when resumed.
+    pub(super) fn pause_send(&self, id: &str, pause: bool) -> bool {
+        let n = {
+            let mut st = self.st();
+            let Some(o) = st.outgoing.get_mut(id) else { return false };
+            if !o.pausable || o.finished.is_some() || o.owner != HOST_ID {
+                return false;
+            }
+            match (pause, o.state) {
+                (true, "sending") => {
+                    o.state = "paused";
+                    o.paused.store(true, Ordering::SeqCst);
+                }
+                (false, "paused") => {
+                    o.state = "sending";
+                    o.paused.store(false, Ordering::SeqCst);
+                }
+                _ => return false,
+            }
+            o.pause_n.clone()
+        };
+        if pause {
+            n.notify_waiters();
+        }
+        self.notify();
+        true
+    }
+
+    /// Hold here while the send is paused. False when it was cancelled meanwhile.
+    async fn wait_unpaused(&self, id: &str) -> bool {
+        loop {
+            let (paused, stopped) = match self.st().outgoing.get(id) {
+                Some(o) => (o.paused.load(Ordering::SeqCst), o.stop.load(Ordering::SeqCst)),
+                None => return false,
+            };
+            if stopped {
+                return false;
+            }
+            if !paused {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     /// Stop a send that is waiting for the other side or already uploading, and tell the other device.
     pub(super) fn cancel_send(&self, id: &str, only_owner: Option<&str>) -> bool {
         let (stop, n, base, session, live, client) = {
@@ -786,6 +836,9 @@ impl Room {
                     client: client.clone(),
                     secure: peer.https,
                     resumable: peer.https && !peer.pk.is_empty(),
+                    pausable: false,
+                    paused: Arc::new(AtomicBool::new(false)),
+                    pause_n: Arc::new(tokio::sync::Notify::new()),
                     session: String::new(),
                     tokens: HashMap::new(),
                     base: peer.base(),
@@ -856,14 +909,20 @@ impl Room {
     /// POST one file to the peer. `body` is counted as it goes, which drives the progress bar.
     /// Send one file. `offset` is where the body starts (a resumed file). On failure the error says whether trying again can help.
     async fn post_file(&self, send_id: &str, pid: &str, file_id: &str, size: u64, offset: Option<u64>, body: reqwest::Body) -> Result<(), bool> {
-        let (base, session, token, client) = {
+        let (base, session, token, client, pause_n) = {
             let st = self.st();
             let Some(o) = st.outgoing.get(send_id) else { return Err(false) };
-            if o.peer_pid != pid || o.state != "sending" {
+            if o.peer_pid != pid {
+                return Err(false);
+            }
+            if o.state == "paused" && offset.is_some() {
+                return Err(true);
+            }
+            if o.state != "sending" {
                 return Err(false);
             }
             let Some(t) = o.tokens.get(file_id) else { return Err(false) };
-            (o.base.clone(), o.session.clone(), t.clone(), o.client.clone())
+            (o.base.clone(), o.session.clone(), t.clone(), o.client.clone(), o.pause_n.clone())
         };
         let qs = {
             let mut ser = form_urlencoded::Serializer::new(String::new());
@@ -881,6 +940,8 @@ impl Room {
         let r = tokio::select! {
             r = req => r,
             _ = stop_n.notified() => return Err(false),
+            // A pause drops the upload on purpose; the caller waits and then carries on from what the receiver kept.
+            _ = pause_n.notified(), if offset.is_some() => return Err(true),
         };
         let (ok, retry) = match &r {
             Ok(r) => (r.status().is_success(), r.status().is_server_error() || r.status() == StatusCode::CONFLICT || r.status() == StatusCode::FORBIDDEN),
@@ -949,13 +1010,25 @@ impl Room {
             let sent = me.counter(&send_id);
             let names: Vec<String> = found.iter().map(|f| f.1.clone()).collect();
             let path_for_log: Vec<PathBuf> = found.iter().map(|f| f.0.clone()).collect();
-            let resumable = me.st().outgoing.get(&send_id).map(|o| o.resumable).unwrap_or(false);
+            let (resumable, paused) = {
+                let mut st = me.st();
+                match st.outgoing.get_mut(&send_id) {
+                    Some(o) => {
+                        o.pausable = o.resumable;
+                        (o.resumable, o.paused.clone())
+                    }
+                    None => (false, Arc::new(AtomicBool::new(false))),
+                }
+            };
             for (i, (path, _, size)) in found.into_iter().enumerate() {
                 let fid = format!("f{i}");
                 let base = sent.load(Ordering::Relaxed);
                 let mut offset = 0u64;
                 let mut tries = 0;
                 loop {
+                    if !me.wait_unpaused(&send_id).await {
+                        return;
+                    }
                     let Ok(mut file) = tokio::fs::File::open(&path).await else {
                         me.set_send_state(&send_id, "failed");
                         return;
@@ -968,9 +1041,15 @@ impl Room {
                     let (c, m) = (sent.clone(), me.clone());
                     let mut last = Instant::now();
                     // Debug builds only: a test can make the first attempt break part way, to prove the resume.
-                    let drop_at = if cfg!(debug_assertions) && tries == 0 && offset == 0 { std::env::var("SENDIT_TEST_DROP").ok().and_then(|v| v.parse::<u64>().ok()) } else { None };
+                    let drop_at = if cfg!(debug_assertions) && tries == 0 && offset == 0 && path.to_string_lossy().contains("resume") { std::env::var("SENDIT_TEST_DROP").ok().and_then(|v| v.parse::<u64>().ok()) } else { None };
+                    // Debug builds only: slow the upload down so a test can pause it half way.
+                    let slow = if cfg!(debug_assertions) { std::env::var("SENDIT_TEST_SLOW").ok().and_then(|v| v.parse::<u64>().ok()) } else { None };
                     let mut seen = 0u64;
+                    let pz = paused.clone();
                     let stream = ReaderStream::with_capacity(file, 256 * 1024).map(move |r| {
+                        if pz.load(Ordering::Relaxed) {
+                            return Err(std::io::Error::other("paused"));
+                        }
                         if let (Ok(b), Some(d)) = (&r, drop_at) {
                             seen += b.len() as u64;
                             if seen > d {
@@ -985,14 +1064,25 @@ impl Room {
                             }
                         }
                         r
+                    })
+                    .then(move |r| async move {
+                        if let Some(ms) = slow {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                        }
+                        r
                     });
                     match me.post_file(&send_id, &pid, &fid, size, resumable.then_some(offset), reqwest::Body::wrap_stream(stream)).await {
                         Ok(()) => break,
-                        Err(true) if resumable && tries < 8 => {
-                            tries += 1;
-                            // The connection broke: find out how much the other side kept, then carry on from there.
+                        Err(true) if resumable && (paused.load(Ordering::SeqCst) || tries < 8) => {
+                            if !paused.load(Ordering::SeqCst) {
+                                tries += 1;
+                            }
+                            // The connection broke (or was paused): find out how much the other side kept, then carry on from there.
                             let mut waited = 0;
                             loop {
+                                if !me.wait_unpaused(&send_id).await {
+                                    return;
+                                }
                                 tokio::time::sleep(Duration::from_secs(1 + (tries as u64).min(4))).await;
                                 waited += 1;
                                 if me.stopper(&send_id).map(|(s, _)| s.load(Ordering::SeqCst)).unwrap_or(true) {
@@ -1244,6 +1334,43 @@ impl Room {
                 } else {
                     err(StatusCode::NOT_FOUND, "gone")
                 }
+            }
+            ("POST", ["sends", id, action]) if wellformed_id(id) && matches!(*action, "pause" | "resume") => {
+                if self.pause_send(id, *action == "pause") {
+                    json_resp(StatusCode::OK, json!({ "ok": true }))
+                } else {
+                    err(StatusCode::CONFLICT, "cannot")
+                }
+            }
+            // The same files to several nearby devices: pick (or take) the files once, offer them to each device.
+            ("POST", ["send-many"]) => {
+                let v = read_json(body, 256 * 1024).await.unwrap_or_default();
+                let mut pids: Vec<String> = v["peers"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().filter(|p| wellformed_id(p)).map(String::from)).take(16).collect()).unwrap_or_default();
+                pids.sort();
+                pids.dedup();
+                pids.retain(|p| self.find_peer(p).is_some());
+                if pids.is_empty() {
+                    return err(StatusCode::NOT_FOUND, "peer-gone");
+                }
+                let mut paths: Vec<PathBuf> = v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().map(PathBuf::from)).take(200).collect()).unwrap_or_default();
+                if paths.is_empty() {
+                    let Some(f) = self.0.hooks.pick.clone() else { return err(StatusCode::NOT_IMPLEMENTED, "unsupported") };
+                    paths = f(if v["kind"] == "folder" { PickKind::Folder } else { PickKind::Files }).await;
+                    if paths.is_empty() {
+                        return json_resp(StatusCode::OK, json!({ "count": 0, "devices": 0 }));
+                    }
+                }
+                let (mut count, mut devices) = (0, 0);
+                for pid in &pids {
+                    if let Ok(n) = self.send_paths(pid, paths.clone()).await {
+                        count = n;
+                        devices += 1;
+                    }
+                }
+                if devices == 0 {
+                    return err(StatusCode::BAD_REQUEST, "nothing-to-send");
+                }
+                json_resp(StatusCode::OK, json!({ "count": count, "devices": devices }))
             }
             ("POST", ["peers", pid, "send-text"]) if wellformed_id(pid) => {
                 let v = read_json(body, MAX_TEXT + 4096).await.unwrap_or_default();

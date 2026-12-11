@@ -7,6 +7,11 @@
 <meta name="theme-color" content="#2a3099" id="meta-theme">
 <title>SendIt</title>
 <link rel="icon" href="/favicon.png" type="image/png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="/s/icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SendIt">
 <link rel="stylesheet" href="/s/style.css">
 <script src="/s/theme.js"></script>
 </head>
@@ -158,6 +163,12 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <div id="nb-radar" class="radar">
       <div class="radar__rings" aria-hidden="true"><i></i><i></i><i></i><span class="radar__dot"></span></div>
       <p class="radar__txt"><b>Looking for devices on this network…</b><span>Open SendIt or LocalSend on another device on the same Wi-Fi and it shows up here.</span></p>
+    </div>
+    <div id="nb-multi" class="watchline multi" hidden>
+      <span id="multi-n" class="label"></span>
+      <button id="multi-files" class="btn btn--sm btn--primary" type="button">Send files</button>
+      <button id="multi-folder" class="btn btn--sm" type="button">Folder</button>
+      <button id="multi-clear" class="btn btn--sm btn--bare" type="button">Clear</button>
     </div>
     <ul id="nb-list" class="peers"></ul>
     <input id="peer-file-input" type="file" multiple hidden>
