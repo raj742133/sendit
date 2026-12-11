@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use sendit_core::room::{ChooseFolderFn, PickFn};
-use sendit_core::{util, Hooks, PickKind, Room, RoomEvent, RoomOptions};
+use sendit_core::{util, Hooks, NotifyMode, PickKind, Room, RoomEvent, RoomOptions};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, DragDropEvent, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -19,15 +19,27 @@ struct AppState {
     hinted: AtomicBool,
 }
 
-fn notify(app: &AppHandle, title: &str, body: &str, only_if_hidden: bool) {
-    if only_if_hidden {
-        if let Some(w) = app.get_webview_window("main") {
-            if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
-                return;
-            }
+fn toast(app: &AppHandle, title: &str, body: &str) {
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// Show a notification for an event of this `kind` if the person's settings allow it right now.
+/// A notification is skipped while the window is in front, but the sound still plays.
+fn notify(app: &AppHandle, kind: &str, title: &str, body: &str) {
+    let Some(st) = app.try_state::<AppState>() else { return };
+    let mode = st.room.notify_mode(kind);
+    if mode == NotifyMode::Off {
+        return;
+    }
+    if mode == NotifyMode::Sound {
+        util::beep();
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
+            return;
         }
     }
-    let _ = app.notification().builder().title(title).body(body).show();
+    toast(app, title, body);
 }
 
 /// Files and folders passed on the command line (the Explorer "Send with SendIt" entry) join the Send list.
@@ -89,7 +101,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<()> {
             api.prevent_close();
             let _ = w.hide();
             if !st.hinted.swap(true, Ordering::Relaxed) {
-                notify(&handle, "SendIt is still running", "Your link stays active. Quit from the tray icon when you are done.", false);
+                toast(&handle, "SendIt is still running", "Your link stays active. Quit from the tray icon when you are done.");
             }
         }
         WindowEvent::DragDrop(DragDropEvent::Enter { position, .. }) | WindowEvent::DragDrop(DragDropEvent::Over { position }) => {
@@ -180,19 +192,31 @@ fn main() {
             });
             let h2 = handle.clone();
             let on_event = Arc::new(move |e: RoomEvent| match e {
-                RoomEvent::JoinRequest { name } => notify(&h2, "A device wants to join", &format!("{name} is asking to connect."), true),
+                RoomEvent::JoinRequest { name } => notify(&h2, "joins", "A device wants to join", &format!("{name} is asking to connect.")),
                 RoomEvent::Item { from, from_name, kind, name } => {
                     if from != sendit_core::HOST_ID {
                         let what = if kind == "text" { "a note" } else { "a file" };
-                        notify(&h2, &format!("{from_name} sent {what}"), &name, true);
+                        notify(&h2, "received", &format!("{from_name} sent {what}"), &name);
                     }
                 }
                 RoomEvent::Offer { from_name, files, bytes } => notify(
                     &h2,
+                    "offers",
                     &format!("{from_name} wants to send you files"),
                     &format!("{files} file{} · {}. Open SendIt to accept.", if files == 1 { "" } else { "s" }, human_bytes(bytes)),
-                    true,
                 ),
+                RoomEvent::Test => {
+                    // A test shows even with the window in front, so the person can see and hear what they chose.
+                    if let Some(st) = h2.try_state::<AppState>() {
+                        let mode = st.room.notify_mode("received");
+                        if mode != NotifyMode::Off {
+                            if mode == NotifyMode::Sound {
+                                util::beep();
+                            }
+                            toast(&h2, "SendIt test", "This is how a notification looks.");
+                        }
+                    }
+                }
                 RoomEvent::Quit => h2.exit(0),
                 RoomEvent::Rotated => {
                     let h3 = h2.clone();

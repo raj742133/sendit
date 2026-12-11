@@ -204,6 +204,67 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Open a file with the program the system uses for it. Callers pass only files they know the person received.
+pub fn open_file(file: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // `start` takes the first quoted argument as a window title, so give it an empty one.
+        let _ = std::process::Command::new("cmd").raw_arg(format!("/c start \"\" \"{}\"", file.display())).creation_flags(0x0800_0000).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(file).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(file).spawn();
+    }
+}
+
+/// Files that would run code or change the system when opened.
+pub fn risky_to_open(file: &Path) -> bool {
+    const RISKY: &[&str] = &[
+        "exe", "com", "bat", "cmd", "ps1", "psm1", "msi", "msp", "scr", "pif", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "jar", "reg", "lnk", "url", "cpl", "dll", "sys", "appx", "msix", "application", "gadget", "inf", "sh", "command", "app", "dmg", "pkg", "deb", "rpm", "appimage", "run", "bin", "desktop", "scf", "chm", "settingcontent-ms",
+    ];
+    match file.extension().and_then(|e| e.to_str()) {
+        Some(e) => RISKY.contains(&e.to_ascii_lowercase().as_str()),
+        None => true,
+    }
+}
+
+/// True while Windows reports a presentation, or a full-screen app or game in front. Always false elsewhere.
+pub fn presenting() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHQueryUserNotificationState(state: *mut i32) -> i32;
+        }
+        let mut s = 0i32;
+        // 2 = busy (full screen), 3 = full-screen Direct3D, 4 = presentation mode
+        unsafe { SHQueryUserNotificationState(&mut s) == 0 && matches!(s, 2..=4) }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Play the system's notification sound.
+pub fn beep() {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBeep(kind: u32) -> i32;
+        }
+        unsafe {
+            MessageBeep(0x40);
+        }
+    }
+}
+
 /// Show a file selected in the platform file manager.
 pub fn reveal_file(file: &Path) {
     #[cfg(windows)]

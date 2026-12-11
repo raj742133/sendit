@@ -30,6 +30,8 @@ use crate::util::{self, content_disposition, lan_addresses, safe_rel_path, safe_
 use crate::zip::{write_zip, zip_fits, Entry};
 
 mod history;
+mod prefs;
+pub use prefs::NotifyMode;
 mod nearby;
 mod tls;
 mod trust;
@@ -60,6 +62,8 @@ pub enum PickKind {
 pub enum RoomEvent {
     JoinRequest { name: String },
     Item { from: String, from_name: String, kind: String, name: String },
+    /// The person asked for a test notification.
+    Test,
     /// A nearby device wants to send files and is waiting for the host to accept.
     Offer { from_name: String, files: usize, bytes: u64 },
     Rotated,
@@ -133,6 +137,8 @@ struct Config {
     watch: Option<watch::WatchCfg>,
     #[serde(default)]
     trusted: Vec<trust::Trusted>,
+    #[serde(default)]
+    notify: prefs::NotifyPrefs,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -217,6 +223,7 @@ struct State_ {
     trusted: Vec<trust::Trusted>,
     auth_seen: HashMap<String, Instant>,
     my_code: String,
+    notify: prefs::NotifyPrefs,
 }
 
 struct Inner {
@@ -479,6 +486,7 @@ impl Room {
                 trusted: cfg.trusted,
                 auth_seen: HashMap::new(),
                 my_code,
+                notify: cfg.notify,
             }),
             tx,
             shutdown: Mutex::new(None),
@@ -528,6 +536,7 @@ impl Room {
                 share_nearby: st.share_nearby,
                 watch: st.watch.clone(),
                 trusted: st.trusted.clone(),
+                notify: st.notify.clone(),
             }
         };
         if let Ok(s) = serde_json::to_string_pretty(&cfg) {
@@ -680,6 +689,7 @@ impl Room {
             snap["nearby"] = Self::nearby_snapshot(&st);
             snap["update"] = self.update_snapshot(&st);
             snap["nearby"]["share"] = json!(st.share_nearby);
+            snap["notify"] = Self::notify_snapshot(&st);
             snap["shell"] = json!({ "can": self.0.hooks.pick.is_some() && util::shell_menu::available(), "on": self.0.hooks.pick.is_some() && util::shell_menu::enabled() });
         } else if d.approved && st.share_nearby && st.nearby {
             snap["nearby"] = Self::nearby_guest_snapshot(&st, &d.id);
@@ -701,6 +711,14 @@ impl Room {
             let mut st = self.st();
             st.items.insert(0, item.clone());
             st.items.truncate(MAX_ITEMS);
+        }
+        // Things that arrive from nearby devices are logged where they are received; phones on the link are logged here.
+        if item.from != HOST_ID && !item.from.starts_with("peer:") {
+            let (name, size) = match item.kind {
+                "text" => (item.text.as_deref().unwrap_or("").trim().lines().next().unwrap_or("").chars().take(80).collect::<String>(), item.text.as_deref().map(|t| t.len() as u64).unwrap_or(0)),
+                _ => (item.name.clone(), item.size),
+            };
+            self.push_history("received", item.kind, &name, size, &item.from_name, item.path.as_deref());
         }
         self.emit(RoomEvent::Item { from: item.from.clone(), from_name: item.from_name.clone(), kind: item.kind.into(), name: item.name.clone() });
         self.notify();

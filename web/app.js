@@ -193,6 +193,7 @@ function setState(s) {
   renderRequests(s);
   renderOffers(s);
   renderNearby(s);
+  renderNotify(s);
   renderUpdate(s);
   renderLists(s);
   renderFolder(s);
@@ -954,28 +955,55 @@ const nbp = () => (state && state.me && state.me.host ? 'host/' : 'nearby/');
 // ---- history (host only) ---------------------------------------------------
 let histBusy = false;
 let histLast = 0;
+let histDir = 'received';
 const fmtWhen = (ms) => new Date(ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+const dayLabel = (ms) => {
+  const d = new Date(ms), t = new Date();
+  const same = (a, b) => a.toDateString() === b.toDateString();
+  if (same(d, t)) return 'Today';
+  const y = new Date(t); y.setDate(t.getDate() - 1);
+  return same(d, y) ? 'Yesterday' : d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+};
+const seenKey = 'sendit.historySeen';
 async function loadHistory() {
   const d = $('history');
-  if (!d.open || histBusy || Date.now() - histLast < 1200) return;
+  if (histBusy || Date.now() - histLast < 1200) return;
   histBusy = true;
   try {
-    const r = await api(`host/history?q=${encodeURIComponent($('hist-q').value)}`).then((x) => x.json());
+    if (localStorage.getItem(seenKey) === null) localStorage.setItem(seenKey, String(Date.now()));
+    const seen = Number(localStorage.getItem(seenKey));
+    const q = `q=${encodeURIComponent($('hist-q').value)}&dir=${histDir}&since=${seen}`;
+    const r = await api(`host/history?${q}`).then((x) => x.json());
     histLast = Date.now();
+    $('hist-n-received').textContent = r.received ? `(${r.received})` : '';
+    $('hist-n-sent').textContent = r.sent ? `(${r.sent})` : '';
+    // "new" means received since the list was last open.
+    const nb = $('hist-new');
+    nb.hidden = !r.fresh || d.open;
+    nb.textContent = `${r.fresh} new`;
+    if (!d.open) return;
     const ul = $('hist-list');
     ul.replaceChildren();
-    if (!r.entries.length) ul.append(h('li', { class: 'hist__none' }, 'Nothing here yet.'));
+    if (!r.entries.length) ul.append(h('li', { class: 'hist__none' }, histDir === 'received' ? 'Nothing received yet. Files and notes from other devices will be listed here.' : 'Nothing here yet.'));
+    let day = '';
     for (const e of r.entries) {
-      const li = h('li', {},
-        h('span', { class: 'hist__dir', title: e.dir === 'sent' ? 'Sent' : 'Received' }, e.dir === 'sent' ? '\u2191' : '\u2193'),
-        h('div', { class: 'hist__txt' }, h('b', { title: e.name }, e.kind === 'text' ? `\u201c${e.name}\u201d` : e.name),
-          h('span', {}, `${e.dir === 'sent' ? 'to' : 'from'} ${e.peer || 'a device'} \u00b7 ${e.kind === 'text' ? 'note' : fmtSize(e.size)} \u00b7 ${fmtWhen(e.at)}`)));
+      const dl = dayLabel(e.at);
+      if (dl !== day) { day = dl; ul.append(h('li', { class: 'hist__day' }, dl)); }
+      const li = h('li', { class: e.dir === 'received' && e.at > seen ? 'is-new' : '' },
+        h('span', { class: 'hist__dir', title: e.dir === 'sent' ? 'Sent' : 'Received' }, e.dir === 'sent' ? '↑' : '↓'),
+        h('div', { class: 'hist__txt' }, h('b', { title: e.name }, e.kind === 'text' ? `“${e.name}”` : e.name),
+          h('span', {}, `${e.dir === 'sent' ? 'to' : 'from'} ${e.peer || 'a device'} · ${e.kind === 'text' ? 'note' : fmtSize(e.size)} · ${new Date(e.at).toLocaleTimeString([], { timeStyle: 'short' })}`)));
       if (e.here) {
+        if (e.kind === 'file') li.append(h('button', { class: 'btn btn--sm btn--bare', type: 'button', onclick: async () => {
+          const x = await api(`host/history/${e.id}/open`, { method: 'POST' }).catch(() => null);
+          if (x && x.status === 403) toast('SendIt does not start programs from here. Use Show to find it.');
+          else if (!x || !x.ok) toast('Could not open it. The file may have moved.');
+        } }, 'Open'));
         li.append(h('button', { class: 'btn btn--sm btn--bare', type: 'button', onclick: () => api(`host/history/${e.id}/reveal`, { method: 'POST' }).catch(() => {}) }, 'Show'));
         const sel = h('select', { 'aria-label': 'Send again to', hidden: true });
         const again = h('button', { class: 'btn btn--sm', type: 'button' }, 'Send again');
         again.addEventListener('click', () => {
-          sel.replaceChildren(h('option', { value: '' }, 'Send to\u2026'), ...peers.map((p) => h('option', { value: p.id }, p.name)));
+          sel.replaceChildren(h('option', { value: '' }, 'Send to…'), ...peers.map((p) => h('option', { value: p.id }, p.name)));
           if (!peers.length) return toast('No nearby device to send to right now.');
           sel.hidden = !sel.hidden;
         });
@@ -991,9 +1019,50 @@ async function loadHistory() {
     }
   } catch { /* offline: leave the old list */ } finally { histBusy = false; }
 }
-$('history').addEventListener('toggle', () => { histLast = 0; loadHistory(); });
+$('history').addEventListener('toggle', () => {
+  histLast = 0;
+  if (!$('history').open) localStorage.setItem(seenKey, String(Date.now()));
+  loadHistory();
+});
 $('hist-q').addEventListener('input', () => { histLast = 0; loadHistory(); });
+for (const b of document.querySelectorAll('.seg__b')) {
+  b.addEventListener('click', () => {
+    histDir = b.dataset.dir;
+    for (const o of document.querySelectorAll('.seg__b')) o.setAttribute('aria-selected', String(o === b));
+    histLast = 0;
+    loadHistory();
+  });
+}
 $('hist-clear').addEventListener('click', async () => { if (confirm('Clear the history of transfers on this PC? Your files are not touched.')) { await api('host/history', { method: 'DELETE' }); histLast = 0; loadHistory(); } });
+
+// ---- notifications (desktop app only) ----
+const NF_LEVELS = [['off', 'Off'], ['toast', 'Notification'], ['sound', 'Notification and sound']];
+function renderNotify(s) {
+  const box = $('notify');
+  box.hidden = !(hostNative && s.notify);
+  if (box.hidden) return;
+  const n = s.notify;
+  for (const k of ['joins', 'offers', 'received']) {
+    const sel = $(`nf-${k}`);
+    if (!sel.options.length) sel.replaceChildren(...NF_LEVELS.map(([v, t]) => h('option', { value: v }, t)));
+    if (document.activeElement !== sel) sel.value = n[k];
+  }
+  $('nf-quiet').checked = n.quietPresenting;
+  $('nf-presenting').textContent = n.presenting ? '(quiet right now)' : '';
+  $('nf-unmute').hidden = !n.muteUntil;
+  const until = n.muteUntil && n.muteUntil < 4e12 ? `Muted until ${new Date(n.muteUntil).toLocaleTimeString([], { timeStyle: 'short' })}` : n.muteUntil ? 'Muted until you turn it on' : '';
+  $('nf-state').textContent = until || (n.presenting ? 'quiet while you present' : [n.joins, n.offers, n.received].every((v) => v === 'off') ? 'all off' : 'on');
+}
+const nfSave = (body) => api('host/notify', { method: 'POST', body: JSON.stringify(body) }).catch(() => null);
+for (const k of ['joins', 'offers', 'received']) $(`nf-${k}`).addEventListener('change', (e) => nfSave({ [k]: e.target.value }));
+$('nf-quiet').addEventListener('change', (e) => nfSave({ quietPresenting: e.target.checked }));
+for (const b of document.querySelectorAll('[data-mute]')) b.addEventListener('click', () => nfSave({ muteMinutes: Number(b.dataset.mute) }));
+$('nf-unmute').addEventListener('click', () => nfSave({ muteMinutes: 0 }));
+$('nf-test').addEventListener('click', async () => {
+  const r = await api('host/notify/test', { method: 'POST' }).then((x) => x.json()).catch(() => null);
+  if (!r) return toast('Could not send a test.');
+  if (!r.shown) toast('Nothing shown: notifications are off, muted or quiet right now.');
+});
 
 function renderWatch(nb) {
   const box = $('nb-watch');
@@ -1030,8 +1099,8 @@ $('w-peer').addEventListener('change', () => { if (state.nearby && state.nearby.
 $('w-off').addEventListener('click', () => api('host/watch', { method: 'POST', body: JSON.stringify({ off: true }) }).catch(() => {}));
 
 function renderNearby(s) {
-  $('history').hidden = !(s.me.host && s.nearby);
-  loadHistory();
+  $('history').hidden = !s.me.host;
+  if (s.me.host) loadHistory();
   const host = s.me.host;
   const sec = $('nearby');
   sec.hidden = !s.nearby;

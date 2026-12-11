@@ -3,4 +3,4 @@ pub mod room;
 pub mod util;
 pub mod zip;
 
-pub use room::{Hooks, Info, PickKind, Room, RoomEvent, RoomOptions, HOST_ID};
+pub use room::{Hooks, Info, NotifyMode, PickKind, Room, RoomEvent, RoomOptions, HOST_ID};

@@ -1384,7 +1384,7 @@ impl Room {
                 self.spawn_send_text(pid.to_string(), text, None, HOST_ID.to_string(), None);
                 json_resp(StatusCode::OK, json!({ "ok": true }))
             }
-            ("GET" | "DELETE", ["history"]) | ("POST", ["history", _, "reveal"]) => match self.host_history(m, parts, _q).await {
+            ("GET" | "DELETE", ["history"]) | ("POST", ["history", _, "reveal" | "open"]) => match self.host_history(m, parts, _q).await {
                 Some(r) => r,
                 None => err(StatusCode::NOT_FOUND, "unknown"),
             },
@@ -1397,6 +1397,8 @@ impl Room {
                 self.history_resend(id, &pid).await
             }
             ("POST", ["watch"]) => self.host_watch(body).await,
+            ("POST", ["notify"]) => self.host_notify(body).await,
+            ("POST", ["notify", "test"]) => self.notify_test(),
             ("POST", ["peers", pid, "trust"]) if wellformed_id(pid) => {
                 let v = read_json(body, 256).await.unwrap_or_default();
                 let on = v["on"].as_bool().unwrap_or(true);

@@ -28,6 +28,10 @@ pub(super) fn load(dir: &Path) -> Vec<Entry> {
 
 impl Room {
     pub(super) fn record_history(&self, dir: &str, kind: &str, name: &str, size: u64, peer: &str, path: Option<&Path>) {
+        self.push_history(dir, kind, name, size, peer, path);
+    }
+
+    pub(super) fn push_history(&self, dir: &str, kind: &str, name: &str, size: u64, peer: &str, path: Option<&Path>) {
         let e = Entry {
             id: rand_b64(8).chars().filter(|c| c.is_ascii_alphanumeric()).collect(),
             at: now_ms(),
@@ -54,23 +58,42 @@ impl Room {
         match (m, parts) {
             ("GET", ["history"]) => {
                 let needle = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+                let only = q.get("dir").map(String::as_str).filter(|d| matches!(*d, "sent" | "received")).map(String::from);
                 let list: Vec<Value> = self
                     .0
                     .history
                     .lock()
                     .unwrap()
                     .iter()
+                    .filter(|e| only.as_deref().map(|d| d == e.dir).unwrap_or(true))
                     .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle) || e.peer.to_lowercase().contains(&needle))
                     .take(200)
                     .map(|e| json!({ "id": e.id, "at": e.at, "dir": e.dir, "kind": e.kind, "name": e.name, "size": e.size, "peer": e.peer, "here": e.path.as_deref().map(|p| Path::new(p).exists()).unwrap_or(false) }))
                     .collect();
-                Some(json_resp(StatusCode::OK, json!({ "entries": list })))
+                let since = q.get("since").and_then(|v| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+                let (received, sent, fresh) = {
+                    let h = self.0.history.lock().unwrap();
+                    (h.iter().filter(|e| e.dir == "received").count(), h.iter().filter(|e| e.dir == "sent").count(), h.iter().filter(|e| e.dir == "received" && e.at > since).count())
+                };
+                Some(json_resp(StatusCode::OK, json!({ "entries": list, "received": received, "sent": sent, "fresh": fresh })))
             }
             ("DELETE", ["history"]) => {
                 self.0.history.lock().unwrap().clear();
                 let _ = std::fs::remove_file(self.0.config_dir.join("history.json"));
                 self.notify();
                 Some(json_resp(StatusCode::OK, json!({ "ok": true })))
+            }
+            ("POST", ["history", id, "open"]) if wellformed_id(id) => {
+                let p = self.0.history.lock().unwrap().iter().find(|e| e.id == *id && e.kind == "file").and_then(|e| e.path.clone());
+                match p.map(PathBuf::from).filter(|p| p.is_file()) {
+                    // Programs and scripts are never started from here; "Show" still reveals them.
+                    Some(p) if util::risky_to_open(&p) => Some(err(StatusCode::FORBIDDEN, "unsafe-type")),
+                    Some(p) => {
+                        util::open_file(&p);
+                        Some(json_resp(StatusCode::OK, json!({ "ok": true })))
+                    }
+                    None => Some(err(StatusCode::NOT_FOUND, "gone")),
+                }
             }
             ("POST", ["history", id, "reveal"]) if wellformed_id(id) => {
                 let p = self.0.history.lock().unwrap().iter().find(|e| e.id == *id).and_then(|e| e.path.clone());

@@ -176,12 +176,35 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   </section>
 
   <details id="history" class="history" hidden>
-    <summary><span class="label">History</span> <span class="history__hint">what you sent to and got from nearby devices</span></summary>
+    <summary><span class="label">History</span> <span id="hist-new" class="badge" hidden></span> <span class="history__hint">everything you got from other devices, and what you sent</span></summary>
     <div class="history__bar">
+      <div class="seg" role="tablist" aria-label="Show">
+        <button class="seg__b" type="button" role="tab" data-dir="received" aria-selected="true">Received <span id="hist-n-received"></span></button>
+        <button class="seg__b" type="button" role="tab" data-dir="sent" aria-selected="false">Sent <span id="hist-n-sent"></span></button>
+        <button class="seg__b" type="button" role="tab" data-dir="" aria-selected="false">All</button>
+      </div>
       <input id="hist-q" type="search" placeholder="Search by name or device" aria-label="Search history" autocomplete="off">
       <button id="hist-clear" class="btn btn--sm btn--bare" type="button">Clear history</button>
     </div>
     <ul id="hist-list" class="hist"></ul>
+  </details>
+
+  <details id="notify" class="history" hidden>
+    <summary><span class="label">Notifications</span> <span id="nf-state" class="history__hint"></span></summary>
+    <div class="nf">
+      <label class="nf__row"><span>Someone wants to join</span><select id="nf-joins" aria-label="Notification for join requests"></select></label>
+      <label class="nf__row"><span>A device wants to send you files</span><select id="nf-offers" aria-label="Notification for incoming offers"></select></label>
+      <label class="nf__row"><span>Files or notes arrived</span><select id="nf-received" aria-label="Notification for arrived files and notes"></select></label>
+      <label class="shareline"><input id="nf-quiet" type="checkbox"> Stay quiet while presenting or running a full-screen app <span id="nf-presenting" class="history__hint"></span></label>
+      <div class="nf__mute">
+        <span class="label">Mute</span>
+        <button class="btn btn--sm" type="button" data-mute="60">1 hour</button>
+        <button class="btn btn--sm" type="button" data-mute="240">4 hours</button>
+        <button class="btn btn--sm" type="button" data-mute="-1">Until I turn it on</button>
+        <button id="nf-unmute" class="btn btn--sm btn--primary" type="button" hidden>Unmute</button>
+        <button id="nf-test" class="btn btn--sm btn--bare" type="button">Send a test</button>
+      </div>
+    </div>
   </details>
 
   <div class="tabs" role="tablist" aria-label="Sheets">

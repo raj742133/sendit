@@ -282,6 +282,52 @@ try {
   assert.ok((await (await fetch(A.api('host/history?q=PIN-ME'), { headers: A.H() })).json()).entries.length >= 1); ok('case does not matter in the search');
   r = await fetch(A.api('host/history'), { headers: { 'x-sendit': '1', cookie: pc } });
   assert.ok(r.status === 403 || r.status === 404); ok('phones cannot read the history');
+  // everything received is listed, including what approved phones upload
+  r = await fetch(A.api('upload?name=from-phone.txt&batch=hp1'), { method: 'PUT', headers: { 'x-sendit': '1', cookie: pc }, body: 'phone file' });
+  assert.ok(r.status === 200 || r.status === 201);
+  r = await fetch(A.api('upload?name=tool.exe&batch=hp2'), { method: 'PUT', headers: { 'x-sendit': '1', cookie: pc }, body: 'MZ' });
+  assert.ok(r.status === 200 || r.status === 201);
+  const recv = await (await fetch(A.api('host/history?dir=received&since=0'), { headers: A.H() })).json();
+  const pf1 = recv.entries.find((e) => e.name === 'from-phone.txt');
+  assert.ok(pf1 && pf1.dir === 'received' && pf1.size === 10 && pf1.here); ok('a file from an approved phone shows up under Received');
+  assert.ok(recv.entries.every((e) => e.dir === 'received') && recv.fresh >= 2); ok('the Received list holds only received things and counts the new ones');
+  const sentOnly = await (await fetch(A.api('host/history?dir=sent'), { headers: A.H() })).json();
+  assert.ok(sentOnly.entries.length && sentOnly.entries.every((e) => e.dir === 'sent') && sentOnly.received >= 2); ok('the Sent list holds only sent things');
+  assert.equal((await (await fetch(A.api('host/history?dir=received&since=' + (Date.now() + 60000)), { headers: A.H() })).json()).fresh, 0); ok('nothing counts as new after the list was last seen');
+  const exe = recv.entries.find((e) => e.name === 'tool.exe');
+  r = await fetch(A.api(`host/history/${exe.id}/open`), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 403); ok('a received program is never started from the history');
+  r = await fetch(A.api('host/history/nosuchid/open'), { method: 'POST', headers: A.H() });
+  assert.equal(r.status, 404); ok('opening something that is not in the history is refused');
+  r = await fetch(A.api(`host/history/${pf1.id}/open`), { method: 'POST', headers: { 'x-sendit': '1', cookie: pc } });
+  assert.ok(r.status === 403 || r.status === 404); ok('phones cannot open files on this PC');
+
+  // notification settings
+  let nf = (await A.snap()).notify;
+  assert.deepEqual([nf.joins, nf.offers, nf.received, nf.quietPresenting, nf.muted], ['toast', 'toast', 'toast', true, false]); ok('notifications start on, as a notification, not muted');
+  r = await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ offers: 'loud' }) });
+  assert.equal(r.status, 400); ok('an unknown level is refused');
+  r = await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ offers: 'sound', received: 'off' }) });
+  nf = (await A.snap()).notify;
+  assert.deepEqual([nf.joins, nf.offers, nf.received], ['toast', 'sound', 'off']); ok('each kind of event has its own level');
+  r = await fetch(A.api('host/notify/test'), { method: 'POST', headers: A.H() });
+  assert.equal((await r.json()).shown, false); ok('a test shows nothing for a level that is off');
+  await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ received: 'sound', quietPresenting: false }) });
+  assert.deepEqual(await (await fetch(A.api('host/notify/test'), { method: 'POST', headers: A.H() })).json(), { shown: true, sound: true }); ok('a test reports a notification and a sound when both are chosen');
+  await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ muteMinutes: 60 }) });
+  nf = (await A.snap()).notify;
+  assert.equal(nf.muted, true); assert.ok(nf.muteUntil > Date.now() + 59 * 60000 && nf.muteUntil < Date.now() + 61 * 60000); ok('muting for an hour sets a time an hour away');
+  assert.equal((await (await fetch(A.api('host/notify/test'), { method: 'POST', headers: A.H() })).json()).shown, false); ok('nothing is shown while muted');
+  await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ muteMinutes: -1 }) });
+  nf = (await A.snap()).notify; assert.ok(nf.muted && nf.muteUntil > 4e12); ok('"until I turn it on" has no end time');
+  await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ muteMinutes: 0 }) });
+  nf = (await A.snap()).notify; assert.equal(nf.muted, false); assert.equal(nf.muteUntil, 0); ok('unmuting works');
+  r = await fetch(A.api('host/notify'), { method: 'POST', headers: { 'x-sendit': '1', 'content-type': 'application/json', cookie: pc }, body: JSON.stringify({ muteMinutes: -1 }) });
+  assert.ok(r.status === 403 || r.status === 404); ok('phones cannot change the notification settings');
+  assert.equal((await A.snap()).notify.muted, false);
+  assert.ok(!('notify' in (await (async () => { const ac = new AbortController(); const rs = await fetch(A.api('events'), { headers: { cookie: pc }, signal: ac.signal }); const rd = rs.body.getReader(); let b = ''; for (;;) { const { value } = await rd.read(); b += new TextDecoder().decode(value); const mm = b.match(/data: (.*)\n/); if (mm) { ac.abort(); return JSON.parse(mm[1]); } } })()))); ok('and they never see them');
+  await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ offers: 'toast', received: 'toast', quietPresenting: true }) });
+
   const pm = hist.find((e) => e.name === 'pin-me.txt');
   r = await fetch(A.api(`host/history/${pm.id}/resend`), { method: 'POST', headers: A.H(), body: JSON.stringify({ peer: peerOfA.id }) });
   assert.equal(r.status, 200);

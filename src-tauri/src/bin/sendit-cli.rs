@@ -24,7 +24,7 @@ async fn main() {
             sendit_core::RoomEvent::Item { from_name, name, .. } => println!("  < {from_name}: {name}"),
             sendit_core::RoomEvent::Offer { from_name, files, .. } => println!("
   ! {from_name} wants to send {files} file(s). Accept it in the SendIt page."),
-            sendit_core::RoomEvent::Quit => {}
+            sendit_core::RoomEvent::Quit | sendit_core::RoomEvent::Test => {}
             sendit_core::RoomEvent::Rotated => println!("  Link changed."),
         })),
         ..Default::default()
