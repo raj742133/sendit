@@ -6,3 +6,4 @@ docs/.frames/
 *.log
 .claude/
 *.pdf
+test-screenshots/

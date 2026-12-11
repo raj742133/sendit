@@ -304,7 +304,7 @@ try {
 
   // notification settings
   let nf = (await A.snap()).notify;
-  assert.deepEqual([nf.joins, nf.offers, nf.received, nf.quietPresenting, nf.muted], ['toast', 'toast', 'toast', true, false]); ok('notifications start on, as a notification, not muted');
+  assert.deepEqual([nf.joins, nf.offers, nf.received, nf.quietPresenting, nf.muteUntil], ['toast', 'toast', 'toast', true, 0]); ok('notifications start on, as a notification, not muted');
   r = await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ offers: 'loud' }) });
   assert.equal(r.status, 400); ok('an unknown level is refused');
   r = await fetch(A.api('host/notify'), { method: 'POST', headers: A.H(), body: JSON.stringify({ offers: 'sound', received: 'off' }) });

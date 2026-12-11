@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "sendit"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "arboard",
  "async-stream",

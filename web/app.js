@@ -817,7 +817,7 @@ function sendStatus(send) {
       if (bps > 1024) { bits.push(`${fmtSize(Math.round(bps))}/s`); const eta = fmtEta((send.total - send.sent) / bps); if (eta && pct < 100) bits.push(eta); }
       return { cls: 'go', text: bits.join(' · '), p: send.total ? send.sent / send.total : 0 };
     }
-    case 'paused': return { cls: 'wait', text: `Paused ${send.label}  ${send.total ? Math.min(100, Math.round((send.sent / send.total) * 100)) : 0}%. Resume to carry on where it stopped.`, p: send.total ? send.sent / send.total : 0 };
+    case 'paused': return { cls: 'hold', text: `Paused at ${send.total ? Math.min(100, Math.round((send.sent / send.total) * 100)) : 0}%. Resume to carry on.`, p: send.total ? send.sent / send.total : 0 };
     case 'cancelled': return { cls: 'bad', text: 'Cancelled.', p: null };
     case 'pin': return { cls: 'wait', text: 'This device asks for a PIN. Type it to send.', p: null };
     case 'done': return { cls: 'ok', text: `Sent ${send.label}`, p: 1 };

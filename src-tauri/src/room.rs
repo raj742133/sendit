@@ -685,7 +685,7 @@ impl Room {
             .collect();
         let mut snap = json!({ "me": me, "hostName": self.0.host_name, "devices": devices, "items": items, "arriving": arriving });
         if d.host {
-            snap["host"] = json!({ "receiveDir": st.receive_dir, "native": self.0.hooks.pick.is_some(), "canChooseFolder": self.0.hooks.choose_folder.is_some() });
+            snap["host"] = json!({ "receiveDir": st.receive_dir, "native": self.0.hooks.pick.is_some() || (cfg!(debug_assertions) && std::env::var_os("SENDIT_TEST_NATIVE").is_some()), "canChooseFolder": self.0.hooks.choose_folder.is_some() });
             snap["nearby"] = Self::nearby_snapshot(&st);
             snap["update"] = self.update_snapshot(&st);
             snap["nearby"]["share"] = json!(st.share_nearby);
